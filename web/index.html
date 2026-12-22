@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0a0d12" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>AirWave Lossless — Wi-Fi Multi-Room Controller</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#03150e" stroke-width="2.4" stroke-linecap="round">
+            <path d="M5 10v4M9 7v10M13 4v16M17 7v10M21 10v4" />
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">
+            AirWave Lossless
+            <span id="connPill" class="pill pill-amber"><span class="dot"></span>Connecting</span>
+          </div>
+          <div class="brand-sub">Bit-exact PCM multi-room speaker hub over Wi-Fi</div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div class="join-pill">
+          <span class="label">Speaker URL</span>
+          <span id="speakerUrlText" class="url">http://.../speaker</span>
+          <button id="copyUrlBtn" class="btn btn-sm" type="button">Copy</button>
+        </div>
+        <a href="/speaker" target="_blank" class="btn btn-cyan">Open Speaker Here</a>
+      </div>
+    </header>
+
+    <!-- Now Playing Hero -->
+    <section class="card player-card">
+      <div class="player-top">
+        <div class="now-meta">
+          <div class="now-badges">
+            <span id="statusPill" class="pill pill-muted">Stopped</span>
+            <span id="losslessPill" class="pill pill-emerald hidden">Lossless PCM</span>
+            <span id="formatPill" class="pill pill-muted">—</span>
+          </div>
+          <h1 id="nowTitle" class="now-title">Select a lossless track</h1>
+          <div id="nowArtist" class="now-sub">Ready to stream to every Wi-Fi speaker in sync</div>
+        </div>
+
+        <div class="transport">
+          <button id="prevBtn" class="btn btn-icon" title="Previous" aria-label="Previous">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/></svg>
+          </button>
+          <button id="playPauseBtn" class="btn-play" title="Play / Pause" aria-label="Play or Pause">
+            <svg id="playIcon" width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+            <svg id="pauseIcon" class="hidden" width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg>
+          </button>
+          <button id="stopBtn" class="btn btn-icon" title="Stop" aria-label="Stop">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+          </button>
+          <button id="nextBtn" class="btn btn-icon" title="Next" aria-label="Next">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M16 6h2v12h-2zM6 6l8.5 6L6 18z"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="progress-row">
+        <span id="elapsedText" class="timecode">0:00</span>
+        <input id="seekSlider" type="range" min="0" max="100" step="0.1" value="0" aria-label="Seek position" />
+        <span id="durationText" class="timecode">0:00</span>
+      </div>
+
+      <div class="player-bottom">
+        <div class="vol-group">
+          <span>Master</span>
+          <input id="masterVolSlider" type="range" min="0" max="1.5" step="0.01" value="1" aria-label="Master volume" />
+          <span id="masterVolText" class="mono" style="min-width:42px;text-align:right">100%</span>
+        </div>
+
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+          <button id="repeatBtn" class="btn btn-sm" type="button">Repeat: All</button>
+          <button id="syncPulseBtn" class="btn btn-sm btn-cyan" type="button">Test Sync Pulse</button>
+          <button id="toggleTuningBtn" class="btn btn-sm" type="button">Sync Tuning</button>
+        </div>
+      </div>
+
+      <div id="tuningPanel" class="tuning-row hidden">
+        <div>
+          <label><span>Start lead-in delay (tighter simultaneous start)</span><span id="leadInVal" class="mono">900 ms</span></label>
+          <input id="leadInSlider" type="range" min="300" max="2500" step="50" value="900" />
+        </div>
+        <div>
+          <label><span>Wi-Fi lookahead buffer (dropout protection)</span><span id="bufferVal" class="mono">1800 ms</span></label>
+          <input id="bufferSlider" type="range" min="600" max="4500" step="100" value="1800" />
+        </div>
+      </div>
+    </section>
+
+    <div class="main-grid">
+      <!-- Library & Upload -->
+      <section class="card">
+        <div class="card-header">
+          <div class="card-title">
+            Lossless Library
+            <span id="trackCountPill" class="pill pill-muted">0</span>
+          </div>
+          <button id="rescanBtn" class="btn btn-sm" type="button">Rescan Folder</button>
+        </div>
+        <div class="card-body">
+          <div id="uploadZone" class="upload-zone" tabindex="0">
+            <strong>Drop FLAC, WAV, ALAC, AIFF files here</strong>
+            <div class="hint">or click to upload straight to your Wi-Fi music library (streamed losslessly at native rate &amp; bit depth)</div>
+            <input id="fileInput" type="file" multiple accept=".flac,.wav,.alac,.m4a,.aiff,.aif,.wv,.ape,.tta,.ogg,.opus,.mp3,.aac" class="hidden" />
+            <div id="uploadProgressWrap" class="upload-progress hidden">
+              <div id="uploadProgressBar"></div>
+            </div>
+            <div id="uploadStatusText" class="hint hidden"></div>
+          </div>
+
+          <div id="trackList" class="track-list"></div>
+        </div>
+      </section>
+
+      <!-- Connected Speakers -->
+      <section class="card">
+        <div class="card-header">
+          <div class="card-title">
+            Connected Speakers
+            <span id="speakerCountPill" class="pill pill-muted">0</span>
+          </div>
+          <span class="pill pill-cyan">Multi-Room Sync</span>
+        </div>
+        <div class="card-body">
+          <div id="speakerList" class="speaker-list"></div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script src="/static/audio-engine.js"></script>
+  <script src="/static/controller.js"></script>
+</body>
+</html>

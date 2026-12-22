@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.part
+.DS_Store
+
+# Runtime / user files
+music/*
+!music/.gitkeep
+windows_app/config.json
+windows_app/recordings/
+windows_app/scrcpy_bin/
+windows_app/dist/
+windows_app/build/
+windows_app/*.spec
+*.exe

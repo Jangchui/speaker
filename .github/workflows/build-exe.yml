@@ -1,0 +1,77 @@
+name: Build Portable Windows EXE
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile portable AirWaveWirelessSpeaker.exe (csc.exe)
+        shell: pwsh
+        run: |
+          $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          if (-not (Test-Path $csc)) {
+            $csc = "$env:WINDIR\Microsoft.NET\Framework\v4.0.30319\csc.exe"
+          }
+          if (-not (Test-Path $csc)) {
+            throw "Could not locate Windows .NET Framework csc.exe"
+          }
+          New-Item -ItemType Directory -Force -Path build_out | Out-Null
+          & $csc /nologo /optimize+ /target:winexe /out:"build_out\AirWaveWirelessSpeaker.exe" `
+            /r:System.dll `
+            /r:System.Core.dll `
+            /r:System.Drawing.dll `
+            /r:System.Windows.Forms.dll `
+            /r:System.IO.Compression.FileSystem.dll `
+            /r:System.Web.Extensions.dll `
+            "windows_app\AirWaveWirelessSpeaker.cs"
+          if ($LASTEXITCODE -ne 0) {
+            throw "csc.exe failed with exit code $LASTEXITCODE"
+          }
+          Get-Item "build_out\AirWaveWirelessSpeaker.exe" | Format-List Name, Length, FullName
+
+      - name: Upload portable EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirWaveWirelessSpeaker-Windows
+          path: build_out/AirWaveWirelessSpeaker.exe
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (on main push or v* tag)
+        if: github.event_name == 'push'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = if ($env:GITHUB_REF -like "refs/tags/*") {
+            $env:GITHUB_REF -replace '^refs/tags/', ''
+          } else {
+            "latest"
+          }
+          if ($tag -eq "latest") {
+            gh release view latest *> $null
+            if ($LASTEXITCODE -eq 0) {
+              gh release upload latest "build_out\AirWaveWirelessSpeaker.exe" --clobber
+            } else {
+              gh release create latest "build_out\AirWaveWirelessSpeaker.exe" `
+                --title "AirWave Wireless Speaker (Latest Portable EXE)" `
+                --notes "Portable Windows executable built automatically by GitHub Actions. Download AirWaveWirelessSpeaker.exe, double-click it, click 'Download Portable scrcpy' on first launch, pair your Android phone once, and click Start Speaker." `
+                --latest
+            }
+          } else {
+            gh release create $tag "build_out\AirWaveWirelessSpeaker.exe" `
+              --title "AirWave Wireless Speaker $tag" `
+              --notes "Portable Windows executable built automatically by GitHub Actions." `
+              --latest
+          }
