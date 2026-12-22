@@ -97,6 +97,7 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           TAG="latest"
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
