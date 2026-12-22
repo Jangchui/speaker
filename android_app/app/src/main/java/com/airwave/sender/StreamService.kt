@@ -1,7 +1,5 @@
 package com.airwave.sender
 
-import android.annotation.SuppressLint
-import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -9,49 +7,69 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.media.AudioAttributes
 import android.media.AudioFormat
-import android.media.AudioPlaybackCaptureConfiguration
-import android.media.AudioRecord
-import android.media.projection.MediaProjection
-import android.media.projection.MediaProjectionManager
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
+import android.provider.OpenableColumns
 import androidx.core.app.NotificationCompat
 import org.json.JSONObject
+import java.io.BufferedInputStream
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.PI
 import kotlin.math.exp
 import kotlin.math.sin
 
+/**
+ * Direct Lossless Wi-Fi Audio Sender Service.
+ *
+ * ZERO MediaProjection / screen recording dialog.
+ * ZERO AudioRecord / microphone indicator.
+ * ZERO audio played from the phone speaker.
+ *
+ * Decodes local audio files (WAV bit-exact passthrough, FLAC, ALAC/M4A, MP3, OGG, AAC)
+ * and streams raw 16/24-bit PCM directly over Wi-Fi TCP to AirWave Receiver on Windows.
+ */
 class StreamService : Service() {
 
     companion object {
-        const val ACTION_START = "com.airwave.sender.START"
+        const val ACTION_PLAY_QUEUE = "com.airwave.sender.PLAY_QUEUE"
+        const val ACTION_TOGGLE_PAUSE = "com.airwave.sender.TOGGLE_PAUSE"
+        const val ACTION_NEXT = "com.airwave.sender.NEXT"
+        const val ACTION_PREV = "com.airwave.sender.PREV"
         const val ACTION_STOP = "com.airwave.sender.STOP"
         const val ACTION_STATE = "com.airwave.sender.STATE"
 
         const val EXTRA_IP = "ip"
         const val EXTRA_PORT = "port"
         const val EXTRA_NAME = "name"
-        const val EXTRA_SAMPLE_RATE = "sample_rate"
-        const val EXTRA_BITS = "bits"
-        const val EXTRA_RESULT_CODE = "result_code"
-        const val EXTRA_RESULT_DATA = "result_data"
+        const val EXTRA_URIS = "uris"
+        const val EXTRA_START_INDEX = "start_index"
 
         const val EXTRA_STATUS = "status"
         const val EXTRA_DETAIL = "detail"
+        const val EXTRA_TRACK = "track"
 
         private const val CHANNEL_ID = "airwave_stream_channel"
         private const val NOTIF_ID = 1001
 
         @Volatile
         var isStreaming: Boolean = false
+
+        @Volatile
+        var isPaused: Boolean = false
 
         fun sendTestChime(ip: String, port: Int, onResult: (Boolean, String) -> Unit) {
             Thread {
@@ -62,7 +80,7 @@ class StreamService : Service() {
                         val out = sock.getOutputStream()
                         val meta = JSONObject().apply {
                             put("name", "${Build.MANUFACTURER} ${Build.MODEL}")
-                            put("source", "Test Chime")
+                            put("track", "Lossless Test Chime")
                         }.toString().toByteArray(Charsets.UTF_8)
                         out.write(Protocol.buildHeader(16, 2, Protocol.FLAG_META, 48000, 0, meta.size))
                         out.write(meta)
@@ -75,7 +93,6 @@ class StreamService : Service() {
                             return@Thread
                         }
 
-                        // Synthesize a clean 16-bit / 48 kHz lossless stereo chime (0.7s)
                         val sr = 48000
                         val totalFrames = (sr * 0.7).toInt()
                         val pcm = ByteArray(totalFrames * 4)
@@ -97,7 +114,7 @@ class StreamService : Service() {
                             pcm[p++] = lo; pcm[p++] = hi
                         }
 
-                        val chunkSize = 7680 // 40ms @ 48kHz 16-bit stereo
+                        val chunkSize = 7680
                         var off = 0
                         var seq = 1
                         while (off < pcm.size) {
@@ -118,10 +135,11 @@ class StreamService : Service() {
     }
 
     private val running = AtomicBoolean(false)
-    private var mediaProjection: MediaProjection? = null
-    private var audioRecord: AudioRecord? = null
+    private val paused = AtomicBoolean(false)
+    private val skipDir = AtomicInteger(0) // -1 prev, +1 next
     private var socket: Socket? = null
     private var worker: Thread? = null
+    private var seq = 1
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -137,147 +155,113 @@ class StreamService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
-            ACTION_START -> {
+            ACTION_TOGGLE_PAUSE -> {
+                val nowPaused = !paused.get()
+                paused.set(nowPaused)
+                isPaused = nowPaused
+                broadcastState(if (nowPaused) "PAUSED" else "STREAMING", if (nowPaused) "Paused (phone silent)" else "Playing directly on Windows speaker")
+                return START_NOT_STICKY
+            }
+            ACTION_NEXT -> {
+                skipDir.set(1)
+                paused.set(false)
+                isPaused = false
+                return START_NOT_STICKY
+            }
+            ACTION_PREV -> {
+                skipDir.set(-1)
+                paused.set(false)
+                isPaused = false
+                return START_NOT_STICKY
+            }
+            ACTION_PLAY_QUEUE -> {
                 val ip = intent.getStringExtra(EXTRA_IP) ?: return START_NOT_STICKY
                 val port = intent.getIntExtra(EXTRA_PORT, Protocol.TCP_AUDIO_PORT)
                 val name = intent.getStringExtra(EXTRA_NAME) ?: ip
-                val sampleRate = intent.getIntExtra(EXTRA_SAMPLE_RATE, 48000)
-                val bits = intent.getIntExtra(EXTRA_BITS, 16)
-                val resCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
-                val resData: Intent? = if (Build.VERSION.SDK_INT >= 33) {
-                    intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
-                } else {
-                    @Suppress("DEPRECATION")
-                    intent.getParcelableExtra(EXTRA_RESULT_DATA)
+                val startIdx = intent.getIntExtra(EXTRA_START_INDEX, 0)
+                val uriStrings = intent.getStringArrayListExtra(EXTRA_URIS) ?: arrayListOf()
+                val uris = uriStrings.mapNotNull { runCatching { Uri.parse(it) }.getOrNull() }
+
+                if (uris.isEmpty()) {
+                    broadcastState("ERROR", "No audio files selected")
+                    stopSelf()
+                    return START_NOT_STICKY
                 }
 
                 startForeground(NOTIF_ID, buildNotification("Connecting to $name…"))
-                if (resCode == Activity.RESULT_OK && resData != null) {
-                    startCaptureAndStream(ip, port, name, sampleRate, bits, resCode, resData)
-                } else {
-                    broadcastState("ERROR", "Screen audio permission denied")
-                    stopSelf()
-                }
+                startQueueStream(ip, port, name, uris, startIdx.coerceIn(0, uris.lastIndex))
             }
         }
         return START_NOT_STICKY
     }
 
-    @SuppressLint("MissingPermission")
-    private fun startCaptureAndStream(
-        ip: String,
-        port: Int,
-        name: String,
-        sampleRate: Int,
-        bits: Int,
-        resCode: Int,
-        resData: Intent
-    ) {
+    private fun startQueueStream(ip: String, port: Int, targetName: String, uris: List<Uri>, startIndex: Int) {
         stopStream()
         running.set(true)
+        paused.set(false)
+        skipDir.set(0)
         isStreaming = true
+        isPaused = false
+        seq = 1
 
         worker = Thread {
             try {
-                val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                val mp = mpm.getMediaProjection(resCode, resData)
-                mediaProjection = mp
-
-                val captureCfg = AudioPlaybackCaptureConfiguration.Builder(mp)
-                    .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
-                    .addMatchingUsage(AudioAttributes.USAGE_GAME)
-                    .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-                    .build()
-
-                // Prefer 16-bit PCM (widely supported natively by Android AudioRecord) or 24-bit packed on API 31+
-                val useFloatTo24 = (bits == 24 && Build.VERSION.SDK_INT >= 29)
-                val encoding = if (useFloatTo24) AudioFormat.ENCODING_PCM_FLOAT else AudioFormat.ENCODING_PCM_16BIT
-                val bytesPerSample = if (useFloatTo24) 4 else 2
-                val outBytesPerSample = if (useFloatTo24) 3 else 2
-
-                val fmt = AudioFormat.Builder()
-                    .setEncoding(encoding)
-                    .setSampleRate(sampleRate)
-                    .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
-                    .build()
-
-                val minBuf = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_STEREO, encoding)
-                val chunkFrames = (sampleRate * 40) / 1000 // 40ms lossless frames
-                val chunkReadBytes = chunkFrames * 2 * bytesPerSample
-                val bufSize = maxOf(minBuf * 2, chunkReadBytes * 4)
-
-                val rec = AudioRecord.Builder()
-                    .setAudioFormat(fmt)
-                    .setBufferSizeInBytes(bufSize)
-                    .setAudioPlaybackCaptureConfig(captureCfg)
-                    .build()
-                audioRecord = rec
-
-                broadcastState("CONNECTING", "Opening Wi-Fi lossless link to $name ($ip)…")
+                broadcastState("CONNECTING", "Connecting to $targetName ($ip)…")
                 val sock = Socket()
                 sock.tcpNoDelay = true
                 sock.sendBufferSize = 256 * 1024
                 sock.connect(InetSocketAddress(ip, port), 5000)
                 socket = sock
 
-                val out: OutputStream = sock.getOutputStream()
+                val out = sock.getOutputStream()
                 val phoneName = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
-                val meta = JSONObject().apply {
-                    put("name", phoneName)
-                    put("source", "Android System Audio")
-                    put("sampleRate", sampleRate)
-                    put("bits", if (useFloatTo24) 24 else 16)
-                    put("channels", 2)
-                }.toString().toByteArray(Charsets.UTF_8)
+                val firstTitle = resolveDisplayName(uris[startIndex])
 
-                out.write(Protocol.buildHeader(if (useFloatTo24) 24 else 16, 2, Protocol.FLAG_META, sampleRate, 0, meta.size))
-                out.write(meta)
+                val hello = JSONObject().apply {
+                    put("name", phoneName)
+                    put("track", firstTitle)
+                    put("source", "Direct Lossless Wi-Fi File")
+                }.toString().toByteArray(Charsets.UTF_8)
+                out.write(Protocol.buildHeader(16, 2, Protocol.FLAG_META, 48000, 0, hello.size))
+                out.write(hello)
                 out.flush()
 
                 val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
                 val reply = reader.readLine()
                 if (reply != null && reply.contains("\"accepted\":false")) {
-                    broadcastState("ERROR", "$name declined the connection")
+                    broadcastState("ERROR", "$targetName declined the connection")
                     return@Thread
                 }
 
-                rec.startRecording()
-                val outBits = if (useFloatTo24) 24 else 16
-                val mbps = (sampleRate * 2 * outBits) / 1_000_000.0
-                updateNotification("Streaming $outBits-bit/${sampleRate / 1000}kHz to $name")
-                broadcastState(
-                    "STREAMING",
-                    String.format("LIVE → %s  ·  %d-bit / %.1f kHz  ·  %.2f Mbps", name, outBits, sampleRate / 1000.0, mbps)
-                )
+                var index = startIndex
+                while (running.get() && index in uris.indices) {
+                    val uri = uris[index]
+                    val title = resolveDisplayName(uri)
+                    skipDir.set(0)
 
-                var seq = 1
-                if (useFloatTo24) {
-                    val fbuf = FloatArray(chunkFrames * 2)
-                    val outPcm = ByteArray(chunkFrames * 2 * 3)
-                    while (running.get()) {
-                        val read = rec.read(fbuf, 0, fbuf.size, AudioRecord.READ_BLOCKING)
-                        if (read <= 0) continue
-                        var p = 0
-                        for (i in 0 until read) {
-                            val clamped = fbuf[i].coerceIn(-1.0f, 0.99999988f)
-                            val v = (clamped * 8388607.0f).toInt().coerceIn(-8388608, 8388607)
-                            outPcm[p++] = (v and 0xFF).toByte()
-                            outPcm[p++] = ((v shr 8) and 0xFF).toByte()
-                            outPcm[p++] = ((v shr 16) and 0xFF).toByte()
-                        }
-                        out.write(Protocol.buildHeader(24, 2, Protocol.FLAG_AUDIO, sampleRate, seq++, p))
-                        out.write(outPcm, 0, p)
+                    // Send track change metadata
+                    val meta = JSONObject().apply {
+                        put("name", phoneName)
+                        put("track", title)
+                    }.toString().toByteArray(Charsets.UTF_8)
+                    out.write(Protocol.buildHeader(16, 2, Protocol.FLAG_META, 48000, seq++, meta.size))
+                    out.write(meta)
+                    out.flush()
+
+                    updateNotification("Playing on $targetName: $title")
+                    broadcastState("STREAMING", "LIVE → $targetName  ·  $title  (${index + 1}/${uris.size})", title)
+
+                    // Try bit-exact WAV passthrough first; otherwise decode via MediaExtractor + MediaCodec
+                    val playedAsWav = tryStreamWavDirect(uri, out, targetName, title)
+                    if (!playedAsWav && running.get() && skipDir.get() == 0) {
+                        streamViaMediaCodec(uri, out, targetName, title)
                     }
-                } else {
-                    val readBuf = ByteArray(chunkReadBytes)
-                    while (running.get()) {
-                        val read = rec.read(readBuf, 0, readBuf.size)
-                        if (read <= 0) continue
-                        val aligned = (read / (2 * outBytesPerSample)) * (2 * outBytesPerSample)
-                        if (aligned > 0) {
-                            out.write(Protocol.buildHeader(16, 2, Protocol.FLAG_AUDIO, sampleRate, seq++, aligned))
-                            out.write(readBuf, 0, aligned)
-                        }
+
+                    val skip = skipDir.getAndSet(0)
+                    index = when {
+                        skip < 0 -> (index - 1).coerceAtLeast(0)
+                        skip > 0 -> index + 1
+                        else -> index + 1
                     }
                 }
             } catch (e: Exception) {
@@ -292,14 +276,309 @@ class StreamService : Service() {
         worker?.start()
     }
 
+    /**
+     * Parses a standard RIFF WAVE header and streams uncompressed 16-bit or 24-bit PCM bit-exactly
+     * without going through MediaCodec. Returns true if the file was a supported PCM WAV.
+     */
+    private fun tryStreamWavDirect(uri: Uri, out: OutputStream, targetName: String, title: String): Boolean {
+        val rawIn = contentResolver.openInputStream(uri) ?: return false
+        BufferedInputStream(rawIn, 65536).use { inp ->
+            val riff = ByteArray(12)
+            if (readFully(inp, riff, 12) < 12) return false
+            if (String(riff, 0, 4, Charsets.US_ASCII) != "RIFF" || String(riff, 8, 4, Charsets.US_ASCII) != "WAVE") {
+                return false
+            }
+
+            var audioFormat = 0
+            var channels = 0
+            var sampleRate = 0
+            var bitsPerSample = 0
+            var dataRemaining = -1L
+
+            val chunkHdr = ByteArray(8)
+            while (readFully(inp, chunkHdr, 8) == 8) {
+                val id = String(chunkHdr, 0, 4, Charsets.US_ASCII)
+                val size = ByteBuffer.wrap(chunkHdr, 4, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
+                if (id == "fmt ") {
+                    if (size < 16L || size > 4096L) return false
+                    val fmt = ByteArray(size.toInt())
+                    if (readFully(inp, fmt, size.toInt()) < size.toInt()) return false
+                    val bb = ByteBuffer.wrap(fmt).order(ByteOrder.LITTLE_ENDIAN)
+                    audioFormat = bb.short.toInt() and 0xFFFF
+                    channels = bb.short.toInt() and 0xFFFF
+                    sampleRate = bb.int
+                    bb.int // byteRate
+                    bb.short // blockAlign
+                    bitsPerSample = bb.short.toInt() and 0xFFFF
+                } else if (id == "data") {
+                    dataRemaining = size
+                    break
+                } else {
+                    var toSkip = size + (size and 1L)
+                    while (toSkip > 0) {
+                        val skipped = inp.skip(toSkip)
+                        if (skipped <= 0) break
+                        toSkip -= skipped
+                    }
+                }
+            }
+
+            // Support uncompressed PCM (format 1), 16 or 24 bit, mono or stereo
+            if (audioFormat != 1 || dataRemaining <= 0) return false
+            if (bitsPerSample != 16 && bitsPerSample != 24) return false
+            if (channels != 1 && channels != 2) return false
+            if (sampleRate < 8000 || sampleRate > 192000) return false
+
+            val mbps = (sampleRate * channels * bitsPerSample) / 1_000_000.0
+            broadcastState(
+                "STREAMING",
+                String.format("BIT-EXACT → %s  ·  %d-bit / %.1f kHz  ·  %.2f Mbps", targetName, bitsPerSample, sampleRate / 1000.0, mbps),
+                title
+            )
+
+            val bytesPerFrame = channels * (bitsPerSample / 8)
+            val chunkBytes = ((sampleRate * 40) / 1000) * bytesPerFrame // 40ms
+            val buf = ByteArray(chunkBytes)
+            val pacer = Pacer(sampleRate.toLong() * bytesPerFrame)
+
+            var left = dataRemaining
+            while (running.get() && skipDir.get() == 0 && left > 0) {
+                if (!waitWhilePaused(out, pacer)) return true
+                val want = minOf(buf.size.toLong(), left).toInt()
+                val n = readFully(inp, buf, want)
+                if (n <= 0) break
+                val aligned = (n / bytesPerFrame) * bytesPerFrame
+                if (aligned > 0) {
+                    out.write(Protocol.buildHeader(bitsPerSample, channels, Protocol.FLAG_AUDIO, sampleRate, seq++, aligned))
+                    out.write(buf, 0, aligned)
+                    out.flush()
+                    pacer.advance(aligned)
+                }
+                left -= n
+            }
+            return true
+        }
+    }
+
+    /**
+     * Decodes FLAC, ALAC/M4A, MP3, OGG, AAC, OPUS, etc. directly to uncompressed PCM over Wi-Fi.
+     */
+    private fun streamViaMediaCodec(uri: Uri, out: OutputStream, targetName: String, title: String) {
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        try {
+            extractor.setDataSource(this, uri, null)
+            var trackIndex = -1
+            var format: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val f = extractor.getTrackFormat(i)
+                val mime = f.getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("audio/")) {
+                    trackIndex = i
+                    format = f
+                    break
+                }
+            }
+            if (trackIndex < 0 || format == null) {
+                broadcastState("ERROR", "No audio track found in $title")
+                return
+            }
+
+            extractor.selectTrack(trackIndex)
+            val mime = format.getString(MediaFormat.KEY_MIME) ?: return
+            codec = MediaCodec.createDecoderByType(mime)
+            codec.configure(format, null, null, 0)
+            codec.start()
+
+            var sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            var channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 2)
+            var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
+            var outBits = 16
+
+            var pacer = Pacer(sampleRate.toLong() * channels * (outBits / 8))
+            val info = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+            var reported = false
+
+            while (running.get() && skipDir.get() == 0 && !outputDone) {
+                if (!waitWhilePaused(out, pacer)) break
+
+                if (!inputDone) {
+                    val inIdx = codec.dequeueInputBuffer(10_000)
+                    if (inIdx >= 0) {
+                        val inBuf = codec.getInputBuffer(inIdx) ?: continue
+                        val sampleSize = extractor.readSampleData(inBuf, 0)
+                        if (sampleSize < 0) {
+                            codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                        } else {
+                            codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
+                            extractor.advance()
+                        }
+                    }
+                }
+
+                val outIdx = codec.dequeueOutputBuffer(info, 10_000)
+                when {
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val of = codec.outputFormat
+                        sampleRate = of.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        channels = of.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 2)
+                        pcmEncoding = if (Build.VERSION.SDK_INT >= 24 && of.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                            of.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                        } else {
+                            AudioFormat.ENCODING_PCM_16BIT
+                        }
+                        outBits = when {
+                            pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT -> 24
+                            Build.VERSION.SDK_INT >= 31 && pcmEncoding == AudioFormat.ENCODING_PCM_24BIT_PACKED -> 24
+                            else -> 16
+                        }
+                        pacer = Pacer(sampleRate.toLong() * channels * (outBits / 8))
+                        reported = false
+                    }
+                    outIdx >= 0 -> {
+                        val outBuf = codec.getOutputBuffer(outIdx)
+                        if (outBuf != null && info.size > 0) {
+                            if (!reported) {
+                                reported = true
+                                val mbps = (sampleRate * channels * outBits) / 1_000_000.0
+                                broadcastState(
+                                    "STREAMING",
+                                    String.format("LOSSLESS → %s  ·  %d-bit / %.1f kHz  ·  %.2f Mbps", targetName, outBits, sampleRate / 1000.0, mbps),
+                                    title
+                                )
+                            }
+
+                            outBuf.position(info.offset)
+                            outBuf.limit(info.offset + info.size)
+
+                            val payload: ByteArray
+                            if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
+                                val floatCount = info.size / 4
+                                val fbb = outBuf.order(ByteOrder.LITTLE_ENDIAN)
+                                val conv = ByteArray(floatCount * 3)
+                                var p = 0
+                                for (i in 0 until floatCount) {
+                                    val clamped = fbb.float.coerceIn(-1.0f, 0.99999988f)
+                                    val v = (clamped * 8388607.0f).toInt().coerceIn(-8388608, 8388607)
+                                    conv[p++] = (v and 0xFF).toByte()
+                                    conv[p++] = ((v shr 8) and 0xFF).toByte()
+                                    conv[p++] = ((v shr 16) and 0xFF).toByte()
+                                }
+                                payload = conv
+                            } else {
+                                val raw = ByteArray(info.size)
+                                outBuf.get(raw)
+                                payload = raw
+                            }
+
+                            // Slice into ~40ms packets
+                            val bytesPerFrame = channels * (outBits / 8)
+                            val maxChunk = ((sampleRate * 40) / 1000) * bytesPerFrame
+                            var off = 0
+                            while (off < payload.size && running.get() && skipDir.get() == 0) {
+                                if (!waitWhilePaused(out, pacer)) break
+                                val len = minOf(maxChunk, payload.size - off)
+                                val aligned = (len / bytesPerFrame) * bytesPerFrame
+                                if (aligned > 0) {
+                                    out.write(Protocol.buildHeader(outBits, channels, Protocol.FLAG_AUDIO, sampleRate, seq++, aligned))
+                                    out.write(payload, off, aligned)
+                                    out.flush()
+                                    pacer.advance(aligned)
+                                }
+                                off += len
+                            }
+                        }
+                        codec.releaseOutputBuffer(outIdx, false)
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            outputDone = true
+                        }
+                    }
+                }
+            }
+        } finally {
+            try { codec?.stop() } catch (_: Exception) {}
+            try { codec?.release() } catch (_: Exception) {}
+            try { extractor.release() } catch (_: Exception) {}
+        }
+    }
+
+    private fun waitWhilePaused(out: OutputStream, pacer: Pacer): Boolean {
+        if (!paused.get()) return true
+        val pauseBegin = SystemClock.elapsedRealtime()
+        var lastPing = pauseBegin
+        while (paused.get() && running.get() && skipDir.get() == 0) {
+            Thread.sleep(60)
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastPing > 3000) {
+                lastPing = now
+                try {
+                    out.write(Protocol.buildHeader(16, 2, Protocol.FLAG_PING, 48000, seq++, 0))
+                    out.flush()
+                } catch (_: Exception) {
+                    return false
+                }
+            }
+        }
+        pacer.addPausedMs(SystemClock.elapsedRealtime() - pauseBegin)
+        return running.get() && skipDir.get() == 0
+    }
+
+    private fun readFully(inp: BufferedInputStream, dst: ByteArray, count: Int): Int {
+        var total = 0
+        while (total < count) {
+            val n = inp.read(dst, total, count - total)
+            if (n <= 0) break
+            total += n
+        }
+        return total
+    }
+
+    private fun resolveDisplayName(uri: Uri): String {
+        runCatching {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) {
+                        val n = c.getString(idx)
+                        if (!n.isNullOrBlank()) return n
+                    }
+                }
+            }
+        }
+        return uri.lastPathSegment?.substringAfterLast('/') ?: "Audio Track"
+    }
+
+    /** Real-time byte pacer with a small lead-in buffer so the receiver never overflows or starves. */
+    private class Pacer(private val bytesPerSec: Long) {
+        private val startMs = SystemClock.elapsedRealtime()
+        private var pausedTotalMs = 0L
+        private var sentBytes = 0L
+
+        fun addPausedMs(ms: Long) {
+            if (ms > 0L) pausedTotalMs += ms
+        }
+
+        fun advance(bytes: Int) {
+            if (bytesPerSec <= 0) return
+            sentBytes += bytes
+            val expectedMs = (sentBytes * 1000L) / bytesPerSec
+            val elapsedMs = SystemClock.elapsedRealtime() - startMs - pausedTotalMs
+            // Allow ~220ms burst ahead for Wi-Fi jitter & receiver pre-buffer
+            val sleepMs = (expectedMs - elapsedMs) - 220L
+            if (sleepMs > 5L) {
+                try { Thread.sleep(sleepMs) } catch (_: InterruptedException) {}
+            }
+        }
+    }
+
     private fun stopStream() {
         val wasRunning = running.getAndSet(false)
+        paused.set(false)
         isStreaming = false
-        try { audioRecord?.stop() } catch (_: Exception) {}
-        try { audioRecord?.release() } catch (_: Exception) {}
-        audioRecord = null
-        try { mediaProjection?.stop() } catch (_: Exception) {}
-        mediaProjection = null
+        isPaused = false
         try { socket?.close() } catch (_: Exception) {}
         socket = null
         if (wasRunning) {
@@ -312,17 +591,18 @@ class StreamService : Service() {
         super.onDestroy()
     }
 
-    private fun broadcastState(status: String, detail: String) {
+    private fun broadcastState(status: String, detail: String, track: String = "") {
         sendBroadcast(Intent(ACTION_STATE).apply {
             setPackage(packageName)
             putExtra(EXTRA_STATUS, status)
             putExtra(EXTRA_DETAIL, detail)
+            if (track.isNotBlank()) putExtra(EXTRA_TRACK, track)
         })
     }
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ch = NotificationChannel(CHANNEL_ID, "AirWave Lossless Stream", NotificationManager.IMPORTANCE_LOW)
+            val ch = NotificationChannel(CHANNEL_ID, "AirWave Direct Wi-Fi Audio", NotificationManager.IMPORTANCE_LOW)
             val nm = getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(ch)
         }
@@ -335,18 +615,25 @@ class StreamService : Service() {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val stopIntent = PendingIntent.getService(
+        val pauseIntent = PendingIntent.getService(
             this,
             1,
+            Intent(this, StreamService::class.java).apply { action = ACTION_TOGGLE_PAUSE },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val stopIntent = PendingIntent.getService(
+            this,
+            2,
             Intent(this, StreamService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("AirWave Lossless Speaker")
+            .setContentTitle("AirWave Lossless Wi-Fi Speaker")
             .setContentText(text)
-            .setSmallIcon(android.R.drawable.ic_lock_silent_mode_off)
+            .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentIntent(openIntent)
-            .addAction(android.R.drawable.ic_media_pause, "Stop", stopIntent)
+            .addAction(android.R.drawable.ic_media_pause, "Pause/Play", pauseIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopIntent)
             .setOngoing(true)
             .build()
     }

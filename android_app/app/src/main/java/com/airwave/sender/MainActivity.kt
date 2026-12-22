@@ -1,22 +1,20 @@
 package com.airwave.sender
 
 import android.Manifest
-import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
-import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.view.View
-import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -28,10 +26,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private lateinit var selectedTargetText: TextView
     private lateinit var detailText: TextView
-    private lateinit var streamBtn: Button
+    private lateinit var pickFilesBtn: Button
     private lateinit var chimeBtn: Button
+    private lateinit var prevBtn: Button
+    private lateinit var playPauseBtn: Button
+    private lateinit var nextBtn: Button
+    private lateinit var stopBtn: Button
     private lateinit var scanBtn: Button
-    private lateinit var qualitySpinner: Spinner
+    private lateinit var queueContainer: LinearLayout
+    private lateinit var emptyQueueText: TextView
     private lateinit var deviceContainer: LinearLayout
     private lateinit var emptyDevicesText: TextView
     private lateinit var manualIpEdit: EditText
@@ -40,12 +43,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var discovery: DiscoveryManager
     private var selectedDevice: ReceiverDevice? = null
     private var lastDevices: List<ReceiverDevice> = emptyList()
-
-    private val qualities = listOf(
-        Triple("16-bit / 48 kHz Lossless PCM (1.54 Mbps)", 48000, 16),
-        Triple("24-bit / 48 kHz Lossless PCM (2.30 Mbps)", 48000, 24),
-        Triple("16-bit / 44.1 kHz CD Lossless PCM (1.41 Mbps)", 44100, 16)
-    )
+    private val queueUris = ArrayList<Uri>()
+    private var currentTrackName: String = ""
 
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -53,25 +52,21 @@ class MainActivity : AppCompatActivity() {
         discovery.scanBluetoothNow()
     }
 
-    private val projectionLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { res ->
-        val target = selectedDevice
-        if (res.resultCode == Activity.RESULT_OK && res.data != null && target != null) {
-            val q = qualities[qualitySpinner.selectedItemPosition.coerceIn(0, qualities.lastIndex)]
-            val svc = Intent(this, StreamService::class.java).apply {
-                action = StreamService.ACTION_START
-                putExtra(StreamService.EXTRA_IP, target.ip)
-                putExtra(StreamService.EXTRA_PORT, target.tcpPort)
-                putExtra(StreamService.EXTRA_NAME, target.name)
-                putExtra(StreamService.EXTRA_SAMPLE_RATE, q.second)
-                putExtra(StreamService.EXTRA_BITS, q.third)
-                putExtra(StreamService.EXTRA_RESULT_CODE, res.resultCode)
-                putExtra(StreamService.EXTRA_RESULT_DATA, res.data)
+    private val filePickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNullOrEmpty()) return@registerForActivityResult
+        for (uri in uris) {
+            runCatching {
+                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            ContextCompat.startForegroundService(this, svc)
-        } else {
-            Toast.makeText(this, "Audio capture permission canceled", Toast.LENGTH_SHORT).show()
+            if (!queueUris.contains(uri)) queueUris.add(uri)
+        }
+        renderQueue()
+        if (selectedDevice != null && !StreamService.isStreaming) {
+            playQueueFrom(0)
+        } else if (selectedDevice == null) {
+            Toast.makeText(this, "Added ${uris.size} track(s). Select your Windows speaker to play.", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -79,7 +74,10 @@ class MainActivity : AppCompatActivity() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val st = intent?.getStringExtra(StreamService.EXTRA_STATUS) ?: return
             val detail = intent.getStringExtra(StreamService.EXTRA_DETAIL) ?: ""
+            val track = intent.getStringExtra(StreamService.EXTRA_TRACK) ?: ""
+            if (track.isNotBlank()) currentTrackName = track
             updateUiStatus(st, detail)
+            renderQueue()
         }
     }
 
@@ -90,21 +88,19 @@ class MainActivity : AppCompatActivity() {
         statusText = findViewById(R.id.statusText)
         selectedTargetText = findViewById(R.id.selectedTargetText)
         detailText = findViewById(R.id.detailText)
-        streamBtn = findViewById(R.id.streamBtn)
+        pickFilesBtn = findViewById(R.id.pickFilesBtn)
         chimeBtn = findViewById(R.id.chimeBtn)
+        prevBtn = findViewById(R.id.prevBtn)
+        playPauseBtn = findViewById(R.id.playPauseBtn)
+        nextBtn = findViewById(R.id.nextBtn)
+        stopBtn = findViewById(R.id.stopBtn)
         scanBtn = findViewById(R.id.scanBtn)
-        qualitySpinner = findViewById(R.id.qualitySpinner)
+        queueContainer = findViewById(R.id.queueContainer)
+        emptyQueueText = findViewById(R.id.emptyQueueText)
         deviceContainer = findViewById(R.id.deviceContainer)
         emptyDevicesText = findViewById(R.id.emptyDevicesText)
         manualIpEdit = findViewById(R.id.manualIpEdit)
         useManualBtn = findViewById(R.id.useManualBtn)
-
-        val adapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_spinner_dropdown_item,
-            qualities.map { it.first }
-        )
-        qualitySpinner.adapter = adapter
 
         discovery = DiscoveryManager(this) { list ->
             lastDevices = list
@@ -112,6 +108,26 @@ class MainActivity : AppCompatActivity() {
                 selectDevice(list[0])
             }
             renderDevices(list)
+        }
+
+        pickFilesBtn.setOnClickListener {
+            filePickerLauncher.launch(arrayOf("audio/*"))
+        }
+
+        prevBtn.setOnClickListener { sendServiceAction(StreamService.ACTION_PREV) }
+        nextBtn.setOnClickListener { sendServiceAction(StreamService.ACTION_NEXT) }
+        stopBtn.setOnClickListener {
+            sendServiceAction(StreamService.ACTION_STOP)
+            updateUiStatus("IDLE", "Stream stopped")
+        }
+        playPauseBtn.setOnClickListener {
+            if (StreamService.isStreaming) {
+                sendServiceAction(StreamService.ACTION_TOGGLE_PAUSE)
+            } else if (queueUris.isNotEmpty()) {
+                playQueueFrom(0)
+            } else {
+                filePickerLauncher.launch(arrayOf("audio/*"))
+            }
         }
 
         scanBtn.setOnClickListener {
@@ -132,7 +148,7 @@ class MainActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
             detailText.text = "Sending lossless test chime to ${target.name}…"
-            StreamService.sendTestChime(target.ip, target.tcpPort) { ok, msg ->
+            StreamService.sendTestChime(target.ip, target.tcpPort) { _, msg ->
                 runOnUiThread {
                     detailText.text = msg
                     Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
@@ -140,32 +156,77 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        streamBtn.setOnClickListener {
-            if (StreamService.isStreaming) {
-                startService(Intent(this, StreamService::class.java).apply { action = StreamService.ACTION_STOP })
-                updateUiStatus("IDLE", "Stream stopped")
-                return@setOnClickListener
-            }
-            val target = selectedDevice
-            if (target == null) {
-                Toast.makeText(this, "Wait for auto-discovery or enter laptop IP", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                requestNeededPermissions()
-                Toast.makeText(this, "Allow Audio permission, then tap Start Streaming again", Toast.LENGTH_LONG).show()
-                return@setOnClickListener
-            }
-            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            projectionLauncher.launch(mpm.createScreenCaptureIntent())
-        }
-
+        handleShareIntent(intent)
         requestNeededPermissions()
+        renderQueue()
         discovery.start()
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleShareIntent(intent)
+    }
+
+    private fun handleShareIntent(intent: Intent?) {
+        if (intent == null) return
+        val added = ArrayList<Uri>()
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val uri: Uri? = if (Build.VERSION.SDK_INT >= 33) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                if (uri != null) added.add(uri)
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val list: ArrayList<Uri>? = if (Build.VERSION.SDK_INT >= 33) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                if (list != null) added.addAll(list)
+            }
+        }
+        if (added.isNotEmpty()) {
+            for (u in added) {
+                if (!queueUris.contains(u)) queueUris.add(u)
+            }
+            renderQueue()
+            if (selectedDevice != null) playQueueFrom(queueUris.indexOf(added[0]).coerceAtLeast(0))
+        }
+    }
+
+    private fun playQueueFrom(startIndex: Int) {
+        val target = selectedDevice
+        if (target == null) {
+            Toast.makeText(this, "Wait for laptop discovery or enter IP first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (queueUris.isEmpty()) {
+            Toast.makeText(this, "Pick audio file(s) first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val svc = Intent(this, StreamService::class.java).apply {
+            action = StreamService.ACTION_PLAY_QUEUE
+            putExtra(StreamService.EXTRA_IP, target.ip)
+            putExtra(StreamService.EXTRA_PORT, target.tcpPort)
+            putExtra(StreamService.EXTRA_NAME, target.name)
+            putExtra(StreamService.EXTRA_START_INDEX, startIndex)
+            putStringArrayListExtra(StreamService.EXTRA_URIS, ArrayList(queueUris.map { it.toString() }))
+        }
+        ContextCompat.startForegroundService(this, svc)
+    }
+
+    private fun sendServiceAction(action: String) {
+        if (!StreamService.isStreaming && action != StreamService.ACTION_STOP) return
+        startService(Intent(this, StreamService::class.java).apply { this.action = action })
+    }
+
     private fun requestNeededPermissions() {
-        val wanted = mutableListOf(Manifest.permission.RECORD_AUDIO)
+        val wanted = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= 31) {
             wanted.add(Manifest.permission.BLUETOOTH_CONNECT)
             wanted.add(Manifest.permission.BLUETOOTH_SCAN)
@@ -184,8 +245,52 @@ class MainActivity : AppCompatActivity() {
     private fun selectDevice(dev: ReceiverDevice) {
         selectedDevice = dev
         selectedTargetText.text = dev.name
-        detailText.text = "${dev.badge}  ·  ${dev.ip}:${dev.tcpPort}"
+        detailText.text = "${dev.badge}  ·  ${dev.ip}:${dev.tcpPort}  ·  Phone speaker silent"
         renderDevices(lastDevices)
+    }
+
+    private fun resolveTrackName(uri: Uri): String {
+        runCatching {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) {
+                        val n = c.getString(idx)
+                        if (!n.isNullOrBlank()) return n
+                    }
+                }
+            }
+        }
+        return uri.lastPathSegment?.substringAfterLast('/') ?: "Audio Track"
+    }
+
+    private fun renderQueue() {
+        queueContainer.removeAllViews()
+        emptyQueueText.visibility = if (queueUris.isEmpty()) View.VISIBLE else View.GONE
+        for ((idx, uri) in queueUris.withIndex()) {
+            val name = resolveTrackName(uri)
+            val isActive = StreamService.isStreaming && name == currentTrackName
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(24, 22, 24, 22)
+                setBackgroundColor(if (isActive) Color.parseColor("#064E3B") else Color.parseColor("#1A2332"))
+                val lp = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+                lp.topMargin = 10
+                layoutParams = lp
+                setOnClickListener { playQueueFrom(idx) }
+            }
+            row.addView(TextView(this).apply {
+                text = if (isActive) "▶  $name" else "${idx + 1}.  $name"
+                textSize = 13f
+                setTextColor(if (isActive) Color.parseColor("#6EE7B7") else Color.parseColor("#F1F5F9"))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                maxLines = 1
+            })
+            queueContainer.addView(row)
+        }
     }
 
     private fun renderDevices(list: List<ReceiverDevice>) {
@@ -239,30 +344,29 @@ class MainActivity : AppCompatActivity() {
     private fun updateUiStatus(status: String, detail: String) {
         when (status) {
             "STREAMING" -> {
-                statusText.text = "STREAMING LOSSLESS"
+                statusText.text = "STREAMING LOSSLESS (PHONE SILENT)"
                 statusText.setTextColor(Color.parseColor("#6EE7B7"))
-                streamBtn.text = "Stop Streaming"
-                streamBtn.setBackgroundColor(Color.parseColor("#F43F5E"))
-                streamBtn.setTextColor(Color.WHITE)
+                playPauseBtn.text = "Pause"
+            }
+            "PAUSED" -> {
+                statusText.text = "PAUSED"
+                statusText.setTextColor(Color.parseColor("#F59E0B"))
+                playPauseBtn.text = "Resume"
             }
             "CONNECTING" -> {
                 statusText.text = "CONNECTING…"
                 statusText.setTextColor(Color.parseColor("#38BDF8"))
-                streamBtn.text = "Cancel"
+                playPauseBtn.text = "Pause"
             }
             "ERROR" -> {
                 statusText.text = "ERROR"
                 statusText.setTextColor(Color.parseColor("#FDA4AF"))
-                streamBtn.text = "Start Streaming"
-                streamBtn.setBackgroundColor(Color.parseColor("#10B981"))
-                streamBtn.setTextColor(Color.parseColor("#04150E"))
+                playPauseBtn.text = "Play"
             }
             else -> {
-                statusText.text = "READY"
+                statusText.text = "READY · NO RECORDING"
                 statusText.setTextColor(Color.parseColor("#38BDF8"))
-                streamBtn.text = "Start Streaming"
-                streamBtn.setBackgroundColor(Color.parseColor("#10B981"))
-                streamBtn.setTextColor(Color.parseColor("#04150E"))
+                playPauseBtn.text = "Play"
             }
         }
         if (detail.isNotBlank()) detailText.text = detail

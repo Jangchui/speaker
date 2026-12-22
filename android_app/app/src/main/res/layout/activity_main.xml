@@ -15,7 +15,7 @@
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="AirWave Sender"
+            android:text="AirWave Direct"
             android:textColor="@color/text"
             android:textSize="26sp"
             android:textStyle="bold" />
@@ -24,11 +24,11 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="2dp"
-            android:text="Bluetooth discovery · Lossless PCM over Wi-Fi"
+            android:text="Direct lossless Wi-Fi speaker · No recording · Phone silent"
             android:textColor="@color/text_dim"
             android:textSize="13sp" />
 
-        <!-- Status Card -->
+        <!-- Status & Transport Card -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -41,7 +41,7 @@
                 android:id="@+id/statusText"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="DISCOVERING DEVICES…"
+                android:text="READY · NO RECORDING"
                 android:textColor="@color/cyan"
                 android:textSize="12sp"
                 android:textStyle="bold" />
@@ -72,30 +72,84 @@
                 android:orientation="horizontal">
 
                 <Button
-                    android:id="@+id/streamBtn"
+                    android:id="@+id/pickFilesBtn"
                     android:layout_width="0dp"
-                    android:layout_height="50dp"
+                    android:layout_height="48dp"
                     android:layout_weight="1"
                     android:backgroundTint="@color/emerald"
-                    android:text="Start Streaming"
+                    android:text="Pick Music Files"
                     android:textAllCaps="false"
                     android:textColor="#04150E"
-                    android:textSize="15sp"
+                    android:textSize="14sp"
                     android:textStyle="bold" />
 
                 <Button
                     android:id="@+id/chimeBtn"
                     android:layout_width="wrap_content"
-                    android:layout_height="50dp"
+                    android:layout_height="48dp"
                     android:layout_marginStart="10dp"
                     android:backgroundTint="@color/card_alt"
                     android:text="Test"
                     android:textAllCaps="false"
                     android:textColor="@color/cyan" />
             </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/prevBtn"
+                    android:layout_width="0dp"
+                    android:layout_height="42dp"
+                    android:layout_weight="1"
+                    android:backgroundTint="@color/card_alt"
+                    android:text="Prev"
+                    android:textAllCaps="false"
+                    android:textColor="@color/text"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/playPauseBtn"
+                    android:layout_width="0dp"
+                    android:layout_height="42dp"
+                    android:layout_marginStart="6dp"
+                    android:layout_weight="1.2"
+                    android:backgroundTint="@color/emerald_dark"
+                    android:text="Play"
+                    android:textAllCaps="false"
+                    android:textColor="#6EE7B7"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/nextBtn"
+                    android:layout_width="0dp"
+                    android:layout_height="42dp"
+                    android:layout_marginStart="6dp"
+                    android:layout_weight="1"
+                    android:backgroundTint="@color/card_alt"
+                    android:text="Next"
+                    android:textAllCaps="false"
+                    android:textColor="@color/text"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/stopBtn"
+                    android:layout_width="0dp"
+                    android:layout_height="42dp"
+                    android:layout_marginStart="6dp"
+                    android:layout_weight="1"
+                    android:backgroundTint="@color/card_alt"
+                    android:text="Stop"
+                    android:textAllCaps="false"
+                    android:textColor="#FDA4AF"
+                    android:textSize="12sp" />
+            </LinearLayout>
         </LinearLayout>
 
-        <!-- Quality Selector -->
+        <!-- Direct Playback Queue -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -107,17 +161,27 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Lossless Quality"
+                android:text="Direct Wi-Fi Queue (WAV · FLAC · ALAC · MP3 · OGG)"
                 android:textColor="@color/text"
-                android:textSize="14sp"
+                android:textSize="13sp"
                 android:textStyle="bold" />
 
-            <Spinner
-                android:id="@+id/qualitySpinner"
+            <LinearLayout
+                android:id="@+id/queueContainer"
                 android:layout_width="match_parent"
-                android:layout_height="44dp"
-                android:layout_marginTop="6dp"
-                android:backgroundTint="@color/text_dim" />
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:orientation="vertical" />
+
+            <TextView
+                android:id="@+id/emptyQueueText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:gravity="center"
+                android:text="Tap 'Pick Music Files' or Share an audio file to AirWave Direct.\nAudio streams straight to Windows — zero sound from your phone."
+                android:textColor="@color/text_dim"
+                android:textSize="12sp" />
         </LinearLayout>
 
         <!-- Discovered Laptops -->
@@ -221,7 +285,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="14dp"
-            android:text="Tip: AudioPlaybackCapture works with Spotify, YouTube, SoundCloud, and local players. Some DRM-locked apps (e.g. Netflix/Apple Music) mute external capture by OS policy."
+            android:text="Tip: For Spotify/YouTube/Netflix with zero phone speaker sound and no recording, connect via Bluetooth Speaker Mode inside AirWave Receiver on Windows. For lossless FLAC/WAV from cast apps (BubbleUPnP, Hi-Fi Cast, Symfonium, VLC), pick 'AirWave Lossless' over Wi-Fi."
             android:textColor="#64748B"
             android:textSize="11sp" />
     </LinearLayout>

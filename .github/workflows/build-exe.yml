@@ -16,23 +16,25 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Compile portable AirWaveReceiver.exe (BT + Wi-Fi lossless speaker)
+      - name: Set up .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Publish portable AirWaveReceiver.exe (Bluetooth A2DP + DLNA Wi-Fi + Direct PCM)
         shell: pwsh
         run: |
-          $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-          if (-not (Test-Path $csc)) {
-            $csc = "$env:WINDIR\Microsoft.NET\Framework\v4.0.30319\csc.exe"
-          }
           New-Item -ItemType Directory -Force -Path build_out | Out-Null
-          & $csc /nologo /optimize+ /target:winexe /out:"build_out\AirWaveReceiver.exe" `
-            /r:System.dll `
-            /r:System.Core.dll `
-            /r:System.Drawing.dll `
-            /r:System.Windows.Forms.dll `
-            /r:System.Web.Extensions.dll `
-            "receiver_win\AirWaveReceiver.cs"
+          dotnet publish "receiver_win\AirWaveReceiver.csproj" `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:DebugType=none `
+            -o build_out
           if ($LASTEXITCODE -ne 0) {
-            throw "AirWaveReceiver.cs failed with exit code $LASTEXITCODE"
+            throw "AirWaveReceiver publish failed with exit code $LASTEXITCODE"
           }
           Get-Item "build_out\AirWaveReceiver.exe" | Format-List Name, Length
 
@@ -103,12 +105,12 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
           fi
-          NOTES="AirWave Lossless Wireless Speaker (Bluetooth Discovery + Lossless PCM over Wi-Fi).\n\n1. Windows laptop: Run AirWaveReceiver.exe (portable, no install needed).\n2. Android phone: Install & open AirWaveSender.apk.\n3. Phone auto-discovers your laptop via Bluetooth & Wi-Fi -> tap your laptop -> Start Streaming."
+          NOTES="AirWave 2.0 Wireless Speaker — Zero phone speaker audio, ZERO recording prompt, ZERO Wireless Debugging.\n\n1. Bluetooth Speaker Mode (ALL apps: Spotify, YouTube, Netflix): Pair phone once in Windows Bluetooth Settings, then click Connect inside AirWaveReceiver.exe.\n2. Wi-Fi Lossless DLNA Mode: Cast FLAC/WAV/M4A directly from BubbleUPnP, Hi-Fi Cast, Symfonium, Neutron, or VLC to 'AirWave Lossless (<PC>)'.\n3. Direct Wi-Fi PCM Mode (AirWaveSender.apk): Pick or Share audio files straight to Windows — bit-exact 16/24-bit WAV & decoded FLAC/ALAC/MP3 with zero phone speaker sound."
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release_assets/AirWaveReceiver.exe release_assets/AirWaveSender.apk --clobber
           else
             gh release create "$TAG" release_assets/AirWaveReceiver.exe release_assets/AirWaveSender.apk \
-              --title "AirWave Lossless Speaker (Windows EXE + Android APK)" \
+              --title "AirWave 2.0 Wireless Speaker (BT A2DP + DLNA Wi-Fi + Direct PCM)" \
               --notes "$(printf "$NOTES")" \
               --latest
           fi

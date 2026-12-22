@@ -1,8 +1,11 @@
-// AirWave Receiver — Portable Single-File Windows Lossless Wireless Speaker
-// Pure C# 5.0 (compiles with built-in .NET Framework 4.x csc.exe into a tiny standalone EXE).
-// Discovery: Bluetooth RFCOMM SDP + Wi-Fi UDP broadcast beacon (port 48910)
-// Transport: Bit-exact uncompressed 16-bit / 24-bit PCM over Wi-Fi TCP (port 48911)
-// Playback:  Native Win32 winmm.dll waveOut (zero external DLLs required)
+// AirWave Receiver 2.0 — Portable Windows Wireless Speaker (.NET 8 + WinRT)
+// Combines ALL 3 wireless speaker modes with ZERO Wireless Debugging & ZERO recording prompts:
+//   1. Native Bluetooth A2DP Speaker (AudioPlaybackConnection) — ALL phone apps (Spotify, YouTube, etc.),
+//      mutes phone speaker automatically, zero phone app needed!
+//   2. Lossless Wi-Fi DLNA/UPnP MediaRenderer (port 48912 + SSDP 1900) — stream lossless FLAC/WAV/M4A
+//      directly from BubbleUPnP, Hi-Fi Cast, Symfonium, Neutron, mConnect, VLC, etc.
+//   3. Lossless Wi-Fi Direct PCM (AWLP TCP port 48911 + UDP beacon 48910) — plays uncompressed 16/24-bit
+//      PCM directly from AirWaveSender.apk (no screen recording, no phone speaker audio!).
 
 using System;
 using System.Collections.Generic;
@@ -14,13 +17,12 @@ using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
-using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 namespace AirWaveReceiver
 {
-    // Shared AirWave Lossless Protocol (AWLP) constants
     public static class Protocol
     {
         public const int UdpDiscoveryPort = 48910;
@@ -89,13 +91,13 @@ namespace AirWaveReceiver
 
         private const uint WAVE_MAPPER = 0xFFFFFFFF;
         private const uint WHDR_DONE = 0x00000001;
-        private const int HeaderStructSize = 48; // safe >= sizeof(WAVEHDR) on x64 (48 bytes)
+        private const int HeaderStructSize = 48;
 
         private IntPtr _hWaveOut = IntPtr.Zero;
         private int _sampleRate = 0;
         private int _bits = 0;
         private int _channels = 0;
-        private int _outputBits = 0; // may fall back 24->16 if a legacy driver rejects 24-bit
+        private int _outputBits = 0;
         private readonly object _lock = new object();
         private readonly List<IntPtr> _inFlightHeaders = new List<IntPtr>();
         private readonly List<IntPtr> _inFlightData = new List<IntPtr>();
@@ -131,7 +133,6 @@ namespace AirWaveReceiver
                     _channels = channels;
                     return true;
                 }
-                // Graceful fallback to 16-bit if a driver rejects 24-bit WAVE_FORMAT_PCM
                 if (targetBits == 24 && TryOpen(sampleRate, 16, channels))
                 {
                     _sampleRate = sampleRate;
@@ -170,13 +171,11 @@ namespace AirWaveReceiver
             lock (_lock)
             {
                 if (_hWaveOut == IntPtr.Zero || length <= 0) return;
-
                 ReapFinishedBuffers();
 
                 byte[] outBytes;
                 if (_bits == 24 && _outputBits == 16)
                 {
-                    // Down-convert 24-bit LE to 16-bit LE with volume applied
                     int samples = length / 3;
                     outBytes = new byte[samples * 2];
                     float gain = muted ? 0f : volume;
@@ -236,7 +235,6 @@ namespace AirWaveReceiver
                     }
                 }
 
-                // Cap in-flight buffers to avoid runaway latency if sender bursts
                 if (_inFlightHeaders.Count > 40) return;
 
                 IntPtr pData = Marshal.AllocHGlobal(outBytes.Length);
@@ -281,18 +279,6 @@ namespace AirWaveReceiver
             }
         }
 
-        public int InFlightCount
-        {
-            get
-            {
-                lock (_lock)
-                {
-                    if (_hWaveOut != IntPtr.Zero) ReapFinishedBuffers();
-                    return _inFlightHeaders.Count;
-                }
-            }
-        }
-
         public void Close()
         {
             lock (_lock) { CloseInternal(); }
@@ -324,7 +310,7 @@ namespace AirWaveReceiver
     }
 
     // =========================================================================
-    // Native Win32 Bluetooth RFCOMM Discovery Advertiser + Paired Scanner
+    // Native Win32 Bluetooth RFCOMM Discovery Advertiser (for AirWaveSender.apk)
     // =========================================================================
     public class BluetoothBeacon
     {
@@ -390,48 +376,6 @@ namespace AirWaveReceiver
             public byte[] filler;
         }
 
-        [StructLayout(LayoutKind.Sequential)]
-        private struct BLUETOOTH_DEVICE_SEARCH_PARAMS
-        {
-            public int dwSize;
-            [MarshalAs(UnmanagedType.Bool)]
-            public bool fReturnAuthenticated;
-            [MarshalAs(UnmanagedType.Bool)]
-            public bool fReturnRemembered;
-            [MarshalAs(UnmanagedType.Bool)]
-            public bool fReturnUnknown;
-            [MarshalAs(UnmanagedType.Bool)]
-            public bool fReturnConnected;
-            [MarshalAs(UnmanagedType.Bool)]
-            public bool fIssueInquiry;
-            public byte cTimeoutMultiplier;
-            public IntPtr hRadio;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct SYSTEMTIME
-        {
-            public ushort wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds;
-        }
-
-        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-        private struct BLUETOOTH_DEVICE_INFO
-        {
-            public int dwSize;
-            public ulong Address;
-            public uint ulClassofDevice;
-            [MarshalAs(UnmanagedType.Bool)]
-            public bool fConnected;
-            [MarshalAs(UnmanagedType.Bool)]
-            public bool fRemembered;
-            [MarshalAs(UnmanagedType.Bool)]
-            public bool fAuthenticated;
-            public SYSTEMTIME stLastSeen;
-            public SYSTEMTIME stLastUsed;
-            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 248)]
-            public string szName;
-        }
-
         [DllImport("ws2_32.dll")]
         private static extern int WSAStartup(short wVersionRequested, out WSADATA lpWSAData);
         [DllImport("ws2_32.dll", SetLastError = true)]
@@ -451,17 +395,10 @@ namespace AirWaveReceiver
         [DllImport("ws2_32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern int WSASetService(ref WSAQUERYSET lpqsRegInfo, int essoperation, int dwControlFlags);
 
-        [DllImport("bthprops.cpl", CharSet = CharSet.Unicode)]
-        private static extern IntPtr BluetoothFindFirstDevice(ref BLUETOOTH_DEVICE_SEARCH_PARAMS pbtsp, ref BLUETOOTH_DEVICE_INFO pbtdi);
-        [DllImport("bthprops.cpl", CharSet = CharSet.Unicode)]
-        private static extern bool BluetoothFindNextDevice(IntPtr hFind, ref BLUETOOTH_DEVICE_INFO pbtdi);
-        [DllImport("bthprops.cpl")]
-        private static extern bool BluetoothFindDeviceClose(IntPtr hFind);
-
         private IntPtr _listenSock = INVALID_SOCKET;
         private volatile bool _running = false;
-        private Func<string> _handshakeJsonProvider;
-        private Action<string> _log;
+        private readonly Func<string> _handshakeJsonProvider;
+        private readonly Action<string> _log;
 
         public bool IsActive { get; private set; }
 
@@ -475,49 +412,28 @@ namespace AirWaveReceiver
         {
             if (_running) return;
             _running = true;
-            Thread t = new Thread(RunServer);
-            t.IsBackground = true;
-            t.Start();
+            new Thread(RunServer) { IsBackground = true }.Start();
         }
 
         private void RunServer()
         {
             try
             {
-                WSADATA wsa;
-                WSAStartup(0x0202, out wsa);
-
+                WSAStartup(0x0202, out WSADATA _);
                 IntPtr sock = socket(AF_BTH, SOCK_STREAM, BTHPROTO_RFCOMM);
-                if (sock == INVALID_SOCKET)
-                {
-                    _log("Bluetooth RFCOMM unavailable (error " + Marshal.GetLastWin32Error() + "). Wi-Fi discovery remains active.");
-                    return;
-                }
+                if (sock == INVALID_SOCKET) return;
                 _listenSock = sock;
 
-                SOCKADDR_BTH local = new SOCKADDR_BTH();
-                local.addressFamily = AF_BTH;
-                local.btAddr = 0;
-                local.serviceClassId = Guid.Empty;
-                local.port = BT_PORT_ANY;
+                SOCKADDR_BTH local = new SOCKADDR_BTH
+                {
+                    addressFamily = AF_BTH,
+                    btAddr = 0,
+                    serviceClassId = Guid.Empty,
+                    port = BT_PORT_ANY
+                };
 
                 int size = Marshal.SizeOf(typeof(SOCKADDR_BTH));
-                if (bind(sock, ref local, size) != 0)
-                {
-                    _log("Bluetooth bind failed (error " + Marshal.GetLastWin32Error() + "). Is Bluetooth turned ON?");
-                    closesocket(sock);
-                    _listenSock = INVALID_SOCKET;
-                    return;
-                }
-
-                if (getsockname(sock, ref local, ref size) != 0)
-                {
-                    closesocket(sock);
-                    _listenSock = INVALID_SOCKET;
-                    return;
-                }
-
-                if (listen(sock, 4) != 0)
+                if (bind(sock, ref local, size) != 0 || getsockname(sock, ref local, ref size) != 0 || listen(sock, 4) != 0)
                 {
                     closesocket(sock);
                     _listenSock = INVALID_SOCKET;
@@ -527,11 +443,7 @@ namespace AirWaveReceiver
                 if (RegisterSdp(local.btAddr, local.port))
                 {
                     IsActive = true;
-                    _log("Bluetooth discovery beacon LIVE (RFCOMM channel " + local.port + ")");
-                }
-                else
-                {
-                    _log("Bluetooth SDP registration warning — Wi-Fi discovery remains active.");
+                    _log("Bluetooth RFCOMM discovery beacon LIVE (channel " + local.port + ")");
                 }
 
                 while (_running)
@@ -540,23 +452,15 @@ namespace AirWaveReceiver
                     if (client == INVALID_SOCKET) break;
                     try
                     {
-                        string json = _handshakeJsonProvider() + "\n";
-                        byte[] bytes = Encoding.UTF8.GetBytes(json);
+                        byte[] bytes = Encoding.UTF8.GetBytes(_handshakeJsonProvider() + "\n");
                         send(client, bytes, bytes.Length, 0);
-                        _log("Sent Wi-Fi stream info to Android phone over Bluetooth!");
                         Thread.Sleep(150);
                     }
                     catch { }
-                    finally
-                    {
-                        closesocket(client);
-                    }
+                    finally { closesocket(client); }
                 }
             }
-            catch (Exception ex)
-            {
-                _log("Bluetooth beacon note: " + ex.Message);
-            }
+            catch { }
             finally
             {
                 IsActive = false;
@@ -570,12 +474,13 @@ namespace AirWaveReceiver
 
         private bool RegisterSdp(ulong btAddr, uint rfcommPort)
         {
-            SOCKADDR_BTH sa = new SOCKADDR_BTH();
-            sa.addressFamily = AF_BTH;
-            sa.btAddr = btAddr;
-            sa.serviceClassId = Protocol.BtServiceGuid;
-            sa.port = rfcommPort;
-
+            SOCKADDR_BTH sa = new SOCKADDR_BTH
+            {
+                addressFamily = AF_BTH,
+                btAddr = btAddr,
+                serviceClassId = Protocol.BtServiceGuid,
+                port = rfcommPort
+            };
             int saSize = Marshal.SizeOf(typeof(SOCKADDR_BTH));
             IntPtr pSa = Marshal.AllocHGlobal(saSize);
             IntPtr pCsa = IntPtr.Zero;
@@ -583,29 +488,29 @@ namespace AirWaveReceiver
             try
             {
                 Marshal.StructureToPtr(sa, pSa, false);
-                CSADDR_INFO csa = new CSADDR_INFO();
-                csa.LocalAddr = new SOCKET_ADDRESS { lpSockaddr = pSa, iSockaddrLength = saSize };
-                csa.RemoteAddr = new SOCKET_ADDRESS { lpSockaddr = IntPtr.Zero, iSockaddrLength = 0 };
-                csa.iSocketType = SOCK_STREAM;
-                csa.iProtocol = BTHPROTO_RFCOMM;
-
+                CSADDR_INFO csa = new CSADDR_INFO
+                {
+                    LocalAddr = new SOCKET_ADDRESS { lpSockaddr = pSa, iSockaddrLength = saSize },
+                    RemoteAddr = new SOCKET_ADDRESS { lpSockaddr = IntPtr.Zero, iSockaddrLength = 0 },
+                    iSocketType = SOCK_STREAM,
+                    iProtocol = BTHPROTO_RFCOMM
+                };
                 pCsa = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(CSADDR_INFO)));
                 Marshal.StructureToPtr(csa, pCsa, false);
-
                 pGuid = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(Guid)));
                 Marshal.StructureToPtr(Protocol.BtServiceGuid, pGuid, false);
 
-                WSAQUERYSET wqs = new WSAQUERYSET();
-                wqs.dwSize = Marshal.SizeOf(typeof(WSAQUERYSET));
-                wqs.lpszServiceInstanceName = "AirWave Lossless Speaker";
-                wqs.lpszComment = "Bluetooth discovery for Wi-Fi lossless PCM speaker";
-                wqs.lpServiceClassId = pGuid;
-                wqs.dwNameSpace = NS_BTH;
-                wqs.dwNumberOfCsAddrs = 1;
-                wqs.lpcsaBuffer = pCsa;
-
-                int r = WSASetService(ref wqs, RNRSERVICE_REGISTER, 0);
-                return r == 0;
+                WSAQUERYSET wqs = new WSAQUERYSET
+                {
+                    dwSize = Marshal.SizeOf(typeof(WSAQUERYSET)),
+                    lpszServiceInstanceName = "AirWave Lossless Speaker",
+                    lpszComment = "Bluetooth discovery for Wi-Fi lossless PCM speaker",
+                    lpServiceClassId = pGuid,
+                    dwNameSpace = NS_BTH,
+                    dwNumberOfCsAddrs = 1,
+                    lpcsaBuffer = pCsa
+                };
+                return WSASetService(ref wqs, RNRSERVICE_REGISTER, 0) == 0;
             }
             finally
             {
@@ -613,47 +518,6 @@ namespace AirWaveReceiver
                 if (pCsa != IntPtr.Zero) Marshal.FreeHGlobal(pCsa);
                 if (pGuid != IntPtr.Zero) Marshal.FreeHGlobal(pGuid);
             }
-        }
-
-        public List<KeyValuePair<string, string>> ScanPairedDevices()
-        {
-            List<KeyValuePair<string, string>> list = new List<KeyValuePair<string, string>>();
-            try
-            {
-                BLUETOOTH_DEVICE_SEARCH_PARAMS sp = new BLUETOOTH_DEVICE_SEARCH_PARAMS();
-                sp.dwSize = Marshal.SizeOf(typeof(BLUETOOTH_DEVICE_SEARCH_PARAMS));
-                sp.fReturnAuthenticated = true;
-                sp.fReturnRemembered = true;
-                sp.fReturnConnected = true;
-                sp.fReturnUnknown = false;
-                sp.fIssueInquiry = false;
-                sp.cTimeoutMultiplier = 1;
-                sp.hRadio = IntPtr.Zero;
-
-                BLUETOOTH_DEVICE_INFO info = new BLUETOOTH_DEVICE_INFO();
-                info.dwSize = Marshal.SizeOf(typeof(BLUETOOTH_DEVICE_INFO));
-
-                IntPtr hFind = BluetoothFindFirstDevice(ref sp, ref info);
-                if (hFind == IntPtr.Zero) return list;
-                try
-                {
-                    do
-                    {
-                        string name = string.IsNullOrEmpty(info.szName) ? "Bluetooth Device" : info.szName;
-                        string addr = info.Address.ToString("X12");
-                        string formatted = string.Format("{0}:{1}:{2}:{3}:{4}:{5}",
-                            addr.Substring(0, 2), addr.Substring(2, 2), addr.Substring(4, 2),
-                            addr.Substring(6, 2), addr.Substring(8, 2), addr.Substring(10, 2));
-                        list.Add(new KeyValuePair<string, string>(name, formatted));
-                    } while (BluetoothFindNextDevice(hFind, ref info));
-                }
-                finally
-                {
-                    BluetoothFindDeviceClose(hFind);
-                }
-            }
-            catch { }
-            return list;
         }
 
         public void Stop()
@@ -668,7 +532,7 @@ namespace AirWaveReceiver
     }
 
     // =========================================================================
-    // Simple Lossless RIFF WAVE Recorder
+    // Optional Lossless RIFF WAVE Recorder (OFF by default)
     // =========================================================================
     public class WavRecorder : IDisposable
     {
@@ -679,7 +543,6 @@ namespace AirWaveReceiver
         private long _dataBytes;
         private readonly object _lock = new object();
 
-        public string FilePath { get; private set; }
         public bool IsRecording { get { return _fs != null; } }
 
         public void Start(string path, int sampleRate, int bits, int channels)
@@ -691,7 +554,6 @@ namespace AirWaveReceiver
                 _bits = bits;
                 _channels = channels;
                 _dataBytes = 0;
-                FilePath = path;
                 _fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read);
                 WriteHeader(0);
             }
@@ -717,7 +579,7 @@ namespace AirWaveReceiver
             bw.Write(Encoding.ASCII.GetBytes("WAVE"));
             bw.Write(Encoding.ASCII.GetBytes("fmt "));
             bw.Write(16);
-            bw.Write((short)1); // PCM
+            bw.Write((short)1);
             bw.Write((short)_channels);
             bw.Write(_sampleRate);
             bw.Write(_sampleRate * blockAlign);
@@ -728,22 +590,13 @@ namespace AirWaveReceiver
             bw.Flush();
         }
 
-        public void Stop()
-        {
-            lock (_lock) { StopInternal(); }
-        }
+        public void Stop() { lock (_lock) { StopInternal(); } }
 
         private void StopInternal()
         {
             if (_fs != null)
             {
-                try
-                {
-                    WriteHeader(_dataBytes);
-                    _fs.Flush();
-                    _fs.Close();
-                }
-                catch { }
+                try { WriteHeader(_dataBytes); _fs.Flush(); _fs.Close(); } catch { }
                 _fs = null;
             }
         }
@@ -752,7 +605,7 @@ namespace AirWaveReceiver
     }
 
     // =========================================================================
-    // Main Dark-Theme Windows Portable Receiver GUI
+    // Main Dark-Theme Windows Wireless Speaker GUI
     // =========================================================================
     public class MainForm : Form
     {
@@ -772,11 +625,12 @@ namespace AirWaveReceiver
         private readonly string _appDir;
         private readonly string _recordingsDir;
         private readonly string _pcName;
-        private readonly JavaScriptSerializer _js = new JavaScriptSerializer();
 
         private readonly WaveOutPlayer _player = new WaveOutPlayer();
         private readonly WavRecorder _recorder = new WavRecorder();
         private BluetoothBeacon _btBeacon;
+        private BluetoothSpeakerManager _btSpeaker;
+        private DlnaRenderer _dlna;
         private TcpListener _tcpListener;
         private UdpClient _udpBroadcaster;
         private UdpClient _udpListener;
@@ -786,12 +640,12 @@ namespace AirWaveReceiver
         private volatile float _volume = 1.0f;
         private volatile bool _autoAccept = true;
         private volatile bool _recordEnabled = false;
-        private volatile int _targetBufferChunks = 4; // ~160ms pre-buffer before playback
+        private volatile int _targetBufferChunks = 4;
         private volatile bool _dropCurrentClient = false;
 
         private string _activeSenderName = "";
         private string _activeSenderIp = "";
-        private string _activeFormat = "Waiting for phone…";
+        private string _activeFormat = "Ready — Wi-Fi Lossless & Bluetooth Speaker";
         private long _bytesSinceLastStat = 0;
         private long _totalPackets = 0;
         private readonly Dictionary<string, DiscoveredDevice> _devices = new Dictionary<string, DiscoveredDevice>();
@@ -803,10 +657,17 @@ namespace AirWaveReceiver
         private Label _heroSub;
         private Label _formatPill;
         private Label _statsLabel;
-        private Label _btPill;
         private Label _wifiPill;
+        private Label _btPill;
         private Button _disconnectBtn;
-        private ListView _deviceList;
+        private Button _playPauseBtn;
+
+        private ListView _btList;
+        private Button _btConnectBtn;
+        private Button _btDisconnectBtn;
+        private CheckBox _btAutoChk;
+
+        private ListView _wifiList;
         private TrackBar _volBar;
         private Label _volVal;
         private Button _muteBtn;
@@ -825,97 +686,123 @@ namespace AirWaveReceiver
             _pcName = Environment.MachineName;
 
             BuildUi();
-            StartNetworking();
+            StartEngines();
         }
 
         private void BuildUi()
         {
-            this.Text = "AirWave Receiver — Lossless Bluetooth + Wi-Fi Speaker";
-            this.Size = new Size(700, 740);
-            this.MinimumSize = new Size(640, 660);
+            this.Text = "AirWave Receiver — Bluetooth Speaker & Lossless Wi-Fi Receiver";
+            this.Size = new Size(740, 820);
+            this.MinimumSize = new Size(680, 740);
             this.StartPosition = FormStartPosition.CenterScreen;
             this.BackColor = ColBg;
             this.ForeColor = ColText;
             this.Font = new Font("Segoe UI", 9.0f);
 
             int pad = 18;
-            int w = 648;
+            int w = 688;
             int y = 14;
 
             // Header
-            Label title = new Label();
-            title.Text = "AirWave Receiver";
-            title.Font = new Font("Segoe UI", 16.5f, FontStyle.Bold);
-            title.ForeColor = ColText;
-            title.AutoSize = true;
-            title.Location = new Point(pad, y);
+            Label title = new Label
+            {
+                Text = "AirWave Receiver",
+                Font = new Font("Segoe UI", 16.5f, FontStyle.Bold),
+                ForeColor = ColText,
+                AutoSize = true,
+                Location = new Point(pad, y)
+            };
             this.Controls.Add(title);
 
-            Label sub = new Label();
-            sub.Text = "Bluetooth discovery  ·  Lossless uncompressed PCM over Wi-Fi";
-            sub.ForeColor = ColDim;
-            sub.AutoSize = true;
-            sub.Location = new Point(pad + 2, y + 32);
+            Label sub = new Label
+            {
+                Text = "No phone speaker audio  ·  No recording  ·  No Wireless Debugging",
+                ForeColor = ColDim,
+                AutoSize = true,
+                Location = new Point(pad + 2, y + 32)
+            };
             this.Controls.Add(sub);
 
-            _statusPill = new Label();
-            _statusPill.Text = "LISTENING";
-            _statusPill.Font = new Font("Segoe UI", 8.5f, FontStyle.Bold);
-            _statusPill.ForeColor = ColCyan;
-            _statusPill.BackColor = Color.FromArgb(12, 45, 66);
-            _statusPill.TextAlign = ContentAlignment.MiddleCenter;
-            _statusPill.Size = new Size(106, 28);
-            _statusPill.Location = new Point(pad + w - 106, y + 10);
-            _statusPill.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _statusPill = new Label
+            {
+                Text = "READY",
+                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
+                ForeColor = ColCyan,
+                BackColor = Color.FromArgb(12, 45, 66),
+                TextAlign = ContentAlignment.MiddleCenter,
+                Size = new Size(124, 28),
+                Location = new Point(pad + w - 124, y + 10),
+                Anchor = AnchorStyles.Top | AnchorStyles.Right
+            };
             this.Controls.Add(_statusPill);
-            y += 62;
+            y += 60;
 
             // Hero Status Card
-            Panel hero = CreateBorderedPanel(pad, y, w, 122, ColCard);
+            Panel hero = CreateBorderedPanel(pad, y, w, 124, ColCard);
             hero.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
 
-            _heroTitle = new Label();
-            _heroTitle.Text = "Waiting for Phone to Connect…";
-            _heroTitle.Font = new Font("Segoe UI", 13.5f, FontStyle.Bold);
-            _heroTitle.ForeColor = ColText;
-            _heroTitle.AutoSize = true;
-            _heroTitle.Location = new Point(16, 14);
+            _heroTitle = new Label
+            {
+                Text = "Waiting for Phone Audio…",
+                Font = new Font("Segoe UI", 13.5f, FontStyle.Bold),
+                ForeColor = ColText,
+                AutoSize = true,
+                Location = new Point(16, 14)
+            };
             hero.Controls.Add(_heroTitle);
 
-            _heroSub = new Label();
-            _heroSub.Text = "Open AirWave Sender on your phone and tap " + _pcName;
-            _heroSub.ForeColor = ColDim;
-            _heroSub.AutoSize = true;
-            _heroSub.Location = new Point(18, 42);
+            _heroSub = new Label
+            {
+                Text = "Bluetooth Speaker (all apps)  OR  Wi-Fi Lossless: AirWave Lossless (" + _pcName + ")",
+                ForeColor = ColDim,
+                AutoSize = true,
+                Location = new Point(18, 42)
+            };
             hero.Controls.Add(_heroSub);
 
-            _formatPill = new Label();
-            _formatPill.Text = "LOSSLESS PCM READY  ·  16 / 24-BIT";
-            _formatPill.Font = new Font("Consolas", 8.0f, FontStyle.Bold);
-            _formatPill.ForeColor = Color.FromArgb(110, 231, 183);
-            _formatPill.BackColor = ColEmeraldDark;
-            _formatPill.AutoSize = true;
-            _formatPill.Padding = new Padding(6, 3, 6, 3);
-            _formatPill.Location = new Point(18, 66);
+            _formatPill = new Label
+            {
+                Text = "BLUETOOTH A2DP + WI-FI LOSSLESS (DLNA & DIRECT PCM)",
+                Font = new Font("Consolas", 8.0f, FontStyle.Bold),
+                ForeColor = Color.FromArgb(110, 231, 183),
+                BackColor = ColEmeraldDark,
+                AutoSize = true,
+                Padding = new Padding(6, 3, 6, 3),
+                Location = new Point(18, 66)
+            };
             hero.Controls.Add(_formatPill);
 
-            _statsLabel = new Label();
-            _statsLabel.Text = "Wi-Fi IP: " + DetectLocalIp() + ":" + Protocol.TcpAudioPort + "  ·  0.00 Mbps";
-            _statsLabel.Font = new Font("Consolas", 8.0f);
-            _statsLabel.ForeColor = ColFaint;
-            _statsLabel.AutoSize = true;
-            _statsLabel.Location = new Point(18, 94);
+            _statsLabel = new Label
+            {
+                Text = "Wi-Fi IP: " + DetectLocalIp() + "  ·  PCM :" + Protocol.TcpAudioPort + "  ·  DLNA :" + DlnaRenderer.HttpPort,
+                Font = new Font("Consolas", 8.0f),
+                ForeColor = ColFaint,
+                AutoSize = true,
+                Location = new Point(18, 95)
+            };
             hero.Controls.Add(_statsLabel);
 
-            _disconnectBtn = MakeButton("Disconnect", ColCardAlt, ColDim, 108, 34);
-            _disconnectBtn.Location = new Point(w - 124, 22);
+            _playPauseBtn = MakeButton("Play / Pause", ColEmeraldDark, Color.FromArgb(110, 231, 183), 116, 30);
+            _playPauseBtn.Location = new Point(w - 132, 16);
+            _playPauseBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _playPauseBtn.Enabled = false;
+            _playPauseBtn.Click += delegate { _dlna?.TogglePlayPause(); };
+            hero.Controls.Add(_playPauseBtn);
+
+            _disconnectBtn = MakeButton("Stop / Drop", ColCardAlt, ColDim, 116, 30);
+            _disconnectBtn.Location = new Point(w - 132, 50);
             _disconnectBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             _disconnectBtn.Enabled = false;
-            _disconnectBtn.Click += delegate { _dropCurrentClient = true; };
+            _disconnectBtn.Click += delegate
+            {
+                _dropCurrentClient = true;
+                _dlna?.Stop();
+                _btSpeaker?.DisconnectAll();
+            };
             hero.Controls.Add(_disconnectBtn);
 
-            Button fwBtn = MakeButton("Allow Firewall", Color.FromArgb(12, 45, 66), ColCyan, 108, 30);
-            fwBtn.Location = new Point(w - 124, 64);
+            Button fwBtn = MakeButton("Allow Firewall", Color.FromArgb(12, 45, 66), ColCyan, 116, 28);
+            fwBtn.Location = new Point(w - 132, 84);
             fwBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             fwBtn.Click += delegate { AllowWindowsFirewall(); };
             hero.Controls.Add(fwBtn);
@@ -923,85 +810,175 @@ namespace AirWaveReceiver
             this.Controls.Add(hero);
             y += 134;
 
-            // Radio badges row
-            _wifiPill = new Label();
-            _wifiPill.Text = "Wi-Fi Beacon: Starting…";
-            _wifiPill.Font = new Font("Consolas", 8.0f, FontStyle.Bold);
-            _wifiPill.BackColor = ColCardAlt;
-            _wifiPill.ForeColor = ColCyan;
-            _wifiPill.Padding = new Padding(8, 4, 8, 4);
-            _wifiPill.AutoSize = true;
-            _wifiPill.Location = new Point(pad, y);
+            // Radio pills
+            _wifiPill = new Label
+            {
+                Text = "Wi-Fi Lossless (DLNA + Direct): Starting…",
+                Font = new Font("Consolas", 8.0f, FontStyle.Bold),
+                BackColor = ColCardAlt,
+                ForeColor = ColCyan,
+                Padding = new Padding(8, 4, 8, 4),
+                AutoSize = true,
+                Location = new Point(pad, y)
+            };
             this.Controls.Add(_wifiPill);
 
-            _btPill = new Label();
-            _btPill.Text = "Bluetooth Beacon: Starting…";
-            _btPill.Font = new Font("Consolas", 8.0f, FontStyle.Bold);
-            _btPill.BackColor = ColCardAlt;
-            _btPill.ForeColor = ColAmber;
-            _btPill.Padding = new Padding(8, 4, 8, 4);
-            _btPill.AutoSize = true;
-            _btPill.Location = new Point(pad + 260, y);
+            _btPill = new Label
+            {
+                Text = "Bluetooth Speaker (A2DP): Starting…",
+                Font = new Font("Consolas", 8.0f, FontStyle.Bold),
+                BackColor = ColCardAlt,
+                ForeColor = ColAmber,
+                Padding = new Padding(8, 4, 8, 4),
+                AutoSize = true,
+                Location = new Point(pad + 340, y)
+            };
             this.Controls.Add(_btPill);
-            y += 34;
+            y += 32;
 
-            // Discovered Devices Card
-            Panel devCard = CreateCard(pad, y, w, 178, "Discovered Devices (Bluetooth + Same Wi-Fi)");
-            Button refreshBtn = MakeButton("Refresh Scan", ColCardAlt, ColText, 104, 24);
-            refreshBtn.Location = new Point(w - 118, 6);
-            refreshBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-            refreshBtn.Click += delegate { RefreshBluetoothDevices(); };
-            devCard.Controls.Add(refreshBtn);
+            // Card 1: Bluetooth Speaker Mode (ALL apps — Spotify, YouTube, Netflix)
+            Panel btCard = CreateCard(pad, y, w, 152, "Bluetooth Speaker Mode — ALL Apps (Spotify, YouTube, Netflix — Phone Silent)");
+            Button btRefresh = MakeButton("Refresh", ColCardAlt, ColText, 78, 23);
+            btRefresh.Location = new Point(w - 92, 6);
+            btRefresh.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            btRefresh.Click += delegate { _ = _btSpeaker?.RefreshAsync(); };
+            btCard.Controls.Add(btRefresh);
 
-            _deviceList = new ListView();
-            _deviceList.View = View.Details;
-            _deviceList.FullRowSelect = true;
-            _deviceList.GridLines = false;
-            _deviceList.BackColor = Color.FromArgb(11, 16, 24);
-            _deviceList.ForeColor = ColText;
-            _deviceList.BorderStyle = BorderStyle.FixedSingle;
-            _deviceList.Location = new Point(12, 42);
-            _deviceList.Size = new Size(w - 24, 124);
-            _deviceList.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
-            _deviceList.Columns.Add("Device Name", 230);
-            _deviceList.Columns.Add("Discovery", 130);
-            _deviceList.Columns.Add("Address / Info", 240);
-            devCard.Controls.Add(_deviceList);
-            this.Controls.Add(devCard);
-            y += 190;
+            _btList = new ListView
+            {
+                View = View.Details,
+                FullRowSelect = true,
+                GridLines = false,
+                BackColor = Color.FromArgb(11, 16, 24),
+                ForeColor = ColText,
+                BorderStyle = BorderStyle.FixedSingle,
+                Location = new Point(12, 42),
+                Size = new Size(w - 154, 78),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
+            };
+            _btList.Columns.Add("Paired Bluetooth Phone", 270);
+            _btList.Columns.Add("Status", 230);
+            btCard.Controls.Add(_btList);
 
-            // Audio Controls Card
-            Panel audioCard = CreateCard(pad, y, w, 126, "Speaker Controls");
+            _btConnectBtn = MakeButton("Connect", ColEmerald, Color.FromArgb(3, 26, 18), 118, 34);
+            _btConnectBtn.Location = new Point(w - 130, 42);
+            _btConnectBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _btConnectBtn.Click += async delegate
+            {
+                if (_btList.SelectedItems.Count == 0 && _btList.Items.Count > 0)
+                    _btList.Items[0].Selected = true;
+                if (_btList.SelectedItems.Count > 0)
+                {
+                    string id = _btList.SelectedItems[0].Tag as string;
+                    if (!string.IsNullOrEmpty(id)) await _btSpeaker.ConnectAsync(id);
+                }
+                else
+                {
+                    Log("Pair your phone in Windows Bluetooth Settings first, then click Refresh.");
+                }
+            };
+            btCard.Controls.Add(_btConnectBtn);
 
-            audioCard.Controls.Add(MakeDim("Volume", 14, 48));
-            _volBar = new TrackBar();
-            _volBar.Minimum = 0;
-            _volBar.Maximum = 150;
-            _volBar.Value = 100;
-            _volBar.TickFrequency = 25;
-            _volBar.BackColor = ColCard;
-            _volBar.Location = new Point(84, 40);
-            _volBar.Size = new Size(w - 252, 32);
-            _volBar.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            _btDisconnectBtn = MakeButton("Disconnect", ColCardAlt, ColDim, 118, 34);
+            _btDisconnectBtn.Location = new Point(w - 130, 84);
+            _btDisconnectBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _btDisconnectBtn.Click += delegate
+            {
+                if (_btList.SelectedItems.Count > 0)
+                {
+                    string id = _btList.SelectedItems[0].Tag as string;
+                    if (!string.IsNullOrEmpty(id)) _btSpeaker.Disconnect(id);
+                }
+                else
+                {
+                    _btSpeaker?.DisconnectAll();
+                }
+            };
+            btCard.Controls.Add(_btDisconnectBtn);
+
+            _btAutoChk = MakeCheck("Auto-connect paired phone as speaker", 14, 125, true);
+            _btAutoChk.CheckedChanged += delegate { if (_btSpeaker != null) _btSpeaker.AutoConnect = _btAutoChk.Checked; };
+            btCard.Controls.Add(_btAutoChk);
+
+            Label btHint = new Label
+            {
+                Text = "Pair phone once in Windows Settings → Bluetooth",
+                ForeColor = ColFaint,
+                Font = new Font("Segoe UI", 8.0f),
+                AutoSize = true,
+                Location = new Point(282, 126)
+            };
+            btCard.Controls.Add(btHint);
+            this.Controls.Add(btCard);
+            y += 162;
+
+            // Card 2: Wi-Fi Lossless Devices (DLNA + Direct Stream)
+            Panel wifiCard = CreateCard(pad, y, w, 122, "Wi-Fi Lossless Mode — DLNA Cast & Direct Music (Zero Phone Audio, Zero Capture)");
+            _wifiList = new ListView
+            {
+                View = View.Details,
+                FullRowSelect = true,
+                GridLines = false,
+                BackColor = Color.FromArgb(11, 16, 24),
+                ForeColor = ColText,
+                BorderStyle = BorderStyle.FixedSingle,
+                Location = new Point(12, 42),
+                Size = new Size(w - 24, 52),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
+            };
+            _wifiList.Columns.Add("Device / Source", 240);
+            _wifiList.Columns.Add("Mode", 150);
+            _wifiList.Columns.Add("Details", 250);
+            wifiCard.Controls.Add(_wifiList);
+
+            Label dlnaHint = new Label
+            {
+                Text = "Cast FLAC/WAV from BubbleUPnP, Hi-Fi Cast, Symfonium, Neutron, or VLC → \"" + _pcName + "\" — or stream files from AirWave Sender.",
+                ForeColor = ColFaint,
+                Font = new Font("Segoe UI", 7.8f),
+                AutoSize = true,
+                Location = new Point(14, 98)
+            };
+            wifiCard.Controls.Add(dlnaHint);
+            this.Controls.Add(wifiCard);
+            y += 132;
+
+            // Card 3: Speaker Controls
+            Panel audioCard = CreateCard(pad, y, w, 114, "Speaker Controls (Wi-Fi Volume, Buffer & Recording)");
+            audioCard.Controls.Add(MakeDim("Volume", 14, 46));
+            _volBar = new TrackBar
+            {
+                Minimum = 0,
+                Maximum = 150,
+                Value = 100,
+                TickFrequency = 25,
+                BackColor = ColCard,
+                Location = new Point(80, 38),
+                Size = new Size(w - 248, 30),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
+            };
             _volBar.Scroll += delegate
             {
                 _volume = _volBar.Value / 100.0f;
                 _volVal.Text = _volBar.Value + "%";
+                _dlna?.SetLocalVolume(Math.Min(100, _volBar.Value), _muted);
             };
             audioCard.Controls.Add(_volBar);
 
-            _volVal = new Label();
-            _volVal.Text = "100%";
-            _volVal.Font = new Font("Consolas", 9.0f, FontStyle.Bold);
-            _volVal.ForeColor = ColText;
-            _volVal.TextAlign = ContentAlignment.MiddleRight;
-            _volVal.Size = new Size(52, 24);
-            _volVal.Location = new Point(w - 162, 46);
-            _volVal.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _volVal = new Label
+            {
+                Text = "100%",
+                Font = new Font("Consolas", 9.0f, FontStyle.Bold),
+                ForeColor = ColText,
+                TextAlign = ContentAlignment.MiddleRight,
+                Size = new Size(52, 24),
+                Location = new Point(w - 160, 44),
+                Anchor = AnchorStyles.Top | AnchorStyles.Right
+            };
             audioCard.Controls.Add(_volVal);
 
             _muteBtn = MakeButton("Mute", ColCardAlt, ColText, 86, 28);
-            _muteBtn.Location = new Point(w - 102, 43);
+            _muteBtn.Location = new Point(w - 102, 41);
             _muteBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             _muteBtn.Click += delegate
             {
@@ -1009,18 +986,21 @@ namespace AirWaveReceiver
                 _muteBtn.Text = _muted ? "Muted" : "Mute";
                 _muteBtn.BackColor = _muted ? Color.FromArgb(69, 10, 24) : ColCardAlt;
                 _muteBtn.ForeColor = _muted ? Color.FromArgb(253, 164, 175) : ColText;
+                _dlna?.SetLocalVolume(Math.Min(100, _volBar.Value), _muted);
             };
             audioCard.Controls.Add(_muteBtn);
 
-            audioCard.Controls.Add(MakeDim("Buffer", 14, 86));
-            _bufBar = new TrackBar();
-            _bufBar.Minimum = 1;
-            _bufBar.Maximum = 12;
-            _bufBar.Value = 4;
-            _bufBar.TickFrequency = 1;
-            _bufBar.BackColor = ColCard;
-            _bufBar.Location = new Point(84, 78);
-            _bufBar.Size = new Size(180, 32);
+            audioCard.Controls.Add(MakeDim("Buffer", 14, 82));
+            _bufBar = new TrackBar
+            {
+                Minimum = 1,
+                Maximum = 12,
+                Value = 4,
+                TickFrequency = 1,
+                BackColor = ColCard,
+                Location = new Point(80, 74),
+                Size = new Size(168, 30)
+            };
             _bufBar.Scroll += delegate
             {
                 _targetBufferChunks = _bufBar.Value;
@@ -1028,27 +1008,28 @@ namespace AirWaveReceiver
             };
             audioCard.Controls.Add(_bufBar);
 
-            _bufVal = new Label();
-            _bufVal.Text = "160 ms";
-            _bufVal.Font = new Font("Consolas", 8.5f, FontStyle.Bold);
-            _bufVal.ForeColor = ColDim;
-            _bufVal.AutoSize = true;
-            _bufVal.Location = new Point(268, 86);
+            _bufVal = new Label
+            {
+                Text = "160 ms",
+                Font = new Font("Consolas", 8.5f, FontStyle.Bold),
+                ForeColor = ColDim,
+                AutoSize = true,
+                Location = new Point(252, 82)
+            };
             audioCard.Controls.Add(_bufVal);
 
-            _autoAcceptChk = MakeCheck("Auto-accept connections", 352, 84, true);
+            _autoAcceptChk = MakeCheck("Auto-accept Direct Wi-Fi", 336, 80, true);
             _autoAcceptChk.CheckedChanged += delegate { _autoAccept = _autoAcceptChk.Checked; };
             audioCard.Controls.Add(_autoAcceptChk);
 
-            _recordChk = MakeCheck("Record WAV", 528, 84, false);
+            _recordChk = MakeCheck("Record WAV (optional)", 520, 80, false);
             _recordChk.CheckedChanged += delegate { _recordEnabled = _recordChk.Checked; };
             audioCard.Controls.Add(_recordChk);
-
             this.Controls.Add(audioCard);
-            y += 138;
+            y += 124;
 
-            // Activity Log
-            Panel logCard = CreateCard(pad, y, w, 134, "Activity Log");
+            // Card 4: Activity Log
+            Panel logCard = CreateCard(pad, y, w, 122, "Activity Log");
             logCard.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
             Button clearBtn = MakeButton("Clear", ColCardAlt, ColDim, 60, 23);
             clearBtn.Location = new Point(w - 74, 6);
@@ -1056,22 +1037,23 @@ namespace AirWaveReceiver
             clearBtn.Click += delegate { _logBox.Clear(); };
             logCard.Controls.Add(clearBtn);
 
-            _logBox = new TextBox();
-            _logBox.Multiline = true;
-            _logBox.ReadOnly = true;
-            _logBox.ScrollBars = ScrollBars.Vertical;
-            _logBox.BackColor = Color.FromArgb(9, 13, 19);
-            _logBox.ForeColor = Color.FromArgb(203, 213, 225);
-            _logBox.Font = new Font("Consolas", 8.0f);
-            _logBox.BorderStyle = BorderStyle.FixedSingle;
-            _logBox.Location = new Point(12, 38);
-            _logBox.Size = new Size(w - 24, 86);
-            _logBox.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
+            _logBox = new TextBox
+            {
+                Multiline = true,
+                ReadOnly = true,
+                ScrollBars = ScrollBars.Vertical,
+                BackColor = Color.FromArgb(9, 13, 19),
+                ForeColor = Color.FromArgb(203, 213, 225),
+                Font = new Font("Consolas", 8.0f),
+                BorderStyle = BorderStyle.FixedSingle,
+                Location = new Point(12, 38),
+                Size = new Size(w - 24, 74),
+                Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right
+            };
             logCard.Controls.Add(_logBox);
             this.Controls.Add(logCard);
 
-            _uiTimer = new System.Windows.Forms.Timer();
-            _uiTimer.Interval = 1000;
+            _uiTimer = new System.Windows.Forms.Timer { Interval = 1000 };
             _uiTimer.Tick += OnUiTick;
             _uiTimer.Start();
 
@@ -1080,16 +1062,10 @@ namespace AirWaveReceiver
 
         private Panel CreateBorderedPanel(int x, int y, int w, int h, Color bg)
         {
-            Panel p = new Panel();
-            p.Location = new Point(x, y);
-            p.Size = new Size(w, h);
-            p.BackColor = bg;
+            Panel p = new Panel { Location = new Point(x, y), Size = new Size(w, h), BackColor = bg };
             p.Paint += delegate(object s, PaintEventArgs e)
             {
-                using (Pen pen = new Pen(ColBorder, 1))
-                {
-                    e.Graphics.DrawRectangle(pen, 0, 0, p.Width - 1, p.Height - 1);
-                }
+                using (Pen pen = new Pen(ColBorder, 1)) e.Graphics.DrawRectangle(pen, 0, 0, p.Width - 1, p.Height - 1);
             };
             return p;
         }
@@ -1098,58 +1074,58 @@ namespace AirWaveReceiver
         {
             Panel p = CreateBorderedPanel(x, y, w, h, ColCard);
             p.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
-            Label lbl = new Label();
-            lbl.Text = titleText;
-            lbl.Font = new Font("Segoe UI", 9.2f, FontStyle.Bold);
-            lbl.ForeColor = ColText;
-            lbl.AutoSize = true;
-            lbl.Location = new Point(14, 9);
-            p.Controls.Add(lbl);
-            Panel sep = new Panel();
-            sep.BackColor = ColBorder;
-            sep.Location = new Point(1, 33);
-            sep.Size = new Size(w - 2, 1);
-            sep.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
-            p.Controls.Add(sep);
+            p.Controls.Add(new Label
+            {
+                Text = titleText,
+                Font = new Font("Segoe UI", 9.0f, FontStyle.Bold),
+                ForeColor = ColText,
+                AutoSize = true,
+                Location = new Point(14, 9)
+            });
+            p.Controls.Add(new Panel
+            {
+                BackColor = ColBorder,
+                Location = new Point(1, 33),
+                Size = new Size(w - 2, 1),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
+            });
             return p;
         }
 
         private Label MakeDim(string text, int x, int y)
         {
-            Label l = new Label();
-            l.Text = text;
-            l.ForeColor = ColDim;
-            l.AutoSize = true;
-            l.Location = new Point(x, y);
-            return l;
+            return new Label { Text = text, ForeColor = ColDim, AutoSize = true, Location = new Point(x, y) };
         }
 
         private Button MakeButton(string text, Color bg, Color fg, int w, int h)
         {
-            Button b = new Button();
-            b.Text = text;
-            b.BackColor = bg;
-            b.ForeColor = fg;
-            b.FlatStyle = FlatStyle.Flat;
+            Button b = new Button
+            {
+                Text = text,
+                BackColor = bg,
+                ForeColor = fg,
+                FlatStyle = FlatStyle.Flat,
+                Cursor = Cursors.Hand,
+                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
+                Size = new Size(w, h)
+            };
             b.FlatAppearance.BorderColor = ColBorder;
             b.FlatAppearance.BorderSize = 1;
-            b.Cursor = Cursors.Hand;
-            b.Font = new Font("Segoe UI", 8.5f, FontStyle.Bold);
-            b.Size = new Size(w, h);
             return b;
         }
 
         private CheckBox MakeCheck(string text, int x, int y, bool initial)
         {
-            CheckBox cb = new CheckBox();
-            cb.Text = text;
-            cb.Checked = initial;
-            cb.ForeColor = ColDim;
-            cb.BackColor = ColCard;
-            cb.Font = new Font("Segoe UI", 8.2f);
-            cb.AutoSize = true;
-            cb.Location = new Point(x, y);
-            return cb;
+            return new CheckBox
+            {
+                Text = text,
+                Checked = initial,
+                ForeColor = ColDim,
+                BackColor = ColCard,
+                Font = new Font("Segoe UI", 8.2f),
+                AutoSize = true,
+                Location = new Point(x, y)
+            };
         }
 
         private void UiInvoke(Action action)
@@ -1169,8 +1145,6 @@ namespace AirWaveReceiver
             UiInvoke(delegate { if (!_logBox.IsDisposed) _logBox.AppendText(line); });
         }
 
-        // ---- Network & Bluetooth Startup ----
-
         private string DetectLocalIp()
         {
             try
@@ -1186,10 +1160,7 @@ namespace AirWaveReceiver
                         if (ip.Address.AddressFamily == AddressFamily.InterNetwork)
                         {
                             string s = ip.Address.ToString();
-                            if (s.StartsWith("192.168.") || s.StartsWith("10.") || s.StartsWith("172."))
-                            {
-                                return s;
-                            }
+                            if (s.StartsWith("192.168.") || s.StartsWith("10.") || s.StartsWith("172.")) return s;
                         }
                     }
                 }
@@ -1208,88 +1179,46 @@ namespace AirWaveReceiver
 
         private string BuildBeaconJson()
         {
-            Dictionary<string, object> obj = new Dictionary<string, object>();
-            obj["app"] = "airwave";
-            obj["role"] = "receiver";
-            obj["name"] = _pcName;
-            obj["ip"] = DetectLocalIp();
-            obj["tcp_port"] = Protocol.TcpAudioPort;
-            obj["ver"] = 1;
-            return _js.Serialize(obj);
+            var obj = new Dictionary<string, object>
+            {
+                ["app"] = "airwave",
+                ["role"] = "receiver",
+                ["name"] = _pcName,
+                ["ip"] = DetectLocalIp(),
+                ["tcp_port"] = Protocol.TcpAudioPort,
+                ["dlna_port"] = DlnaRenderer.HttpPort,
+                ["ver"] = 2
+            };
+            return JsonSerializer.Serialize(obj);
         }
 
-        private void StartNetworking()
+        private void StartEngines()
         {
-            // 1. TCP lossless PCM server
-            Thread tcpThread = new Thread(RunTcpServer);
-            tcpThread.IsBackground = true;
-            tcpThread.Start();
+            // 1. Native Bluetooth A2DP Speaker Mode (ALL phone apps — Spotify, YouTube, Netflix!)
+            _btSpeaker = new BluetoothSpeakerManager(Log, () => UiInvoke(RefreshStatusAndLists));
+            _btSpeaker.Start();
 
-            // 2. Wi-Fi UDP broadcast beacon (every 1s)
-            Thread bcastThread = new Thread(RunUdpBroadcaster);
-            bcastThread.IsBackground = true;
-            bcastThread.Start();
+            // 2. Lossless Wi-Fi DLNA/UPnP MediaRenderer (BubbleUPnP, Hi-Fi Cast, Symfonium, VLC, etc.)
+            _dlna = new DlnaRenderer(_pcName, DetectLocalIp, Log, () => UiInvoke(RefreshStatusAndLists));
+            _dlna.Start();
 
-            // 3. Wi-Fi UDP discovery listener (sees phones with app open)
-            Thread ulistThread = new Thread(RunUdpListener);
-            ulistThread.IsBackground = true;
-            ulistThread.Start();
+            // 3. Direct Lossless Wi-Fi PCM TCP Server (for AirWaveSender.apk direct music streaming)
+            new Thread(RunTcpServer) { IsBackground = true }.Start();
+            new Thread(RunUdpBroadcaster) { IsBackground = true }.Start();
+            new Thread(RunUdpListener) { IsBackground = true }.Start();
 
-            // 4. Bluetooth RFCOMM SPP discovery beacon + paired devices
+            // 4. Optional Bluetooth RFCOMM discovery beacon for AirWaveSender.apk
             _btBeacon = new BluetoothBeacon(BuildBeaconJson, Log);
             _btBeacon.Start();
-            RefreshBluetoothDevices();
-        }
-
-        private void RefreshBluetoothDevices()
-        {
-            Thread t = new Thread(delegate()
-            {
-                if (_btBeacon == null) return;
-                List<KeyValuePair<string, string>> btList = _btBeacon.ScanPairedDevices();
-                lock (_devLock)
-                {
-                    foreach (KeyValuePair<string, string> kv in btList)
-                    {
-                        string key = "bt:" + kv.Value;
-                        if (!_devices.ContainsKey(key))
-                        {
-                            _devices[key] = new DiscoveredDevice
-                            {
-                                Key = key,
-                                Name = kv.Key,
-                                Detail = kv.Value,
-                                ViaBluetooth = true,
-                                LastSeen = DateTime.Now
-                            };
-                        }
-                        else
-                        {
-                            _devices[key].ViaBluetooth = true;
-                            _devices[key].LastSeen = DateTime.Now;
-                        }
-                    }
-                }
-                UiInvoke(RenderDeviceList);
-            });
-            t.IsBackground = true;
-            t.Start();
         }
 
         private void RunUdpBroadcaster()
         {
             try
             {
-                _udpBroadcaster = new UdpClient();
-                _udpBroadcaster.EnableBroadcast = true;
+                _udpBroadcaster = new UdpClient { EnableBroadcast = true };
                 IPEndPoint bcastEp = new IPEndPoint(IPAddress.Broadcast, Protocol.UdpDiscoveryPort);
-                Log("Wi-Fi UDP discovery beacon started on port " + Protocol.UdpDiscoveryPort);
-                UiInvoke(delegate
-                {
-                    _wifiPill.Text = "Wi-Fi Beacon: LIVE (" + DetectLocalIp() + ")";
-                    _wifiPill.ForeColor = Color.FromArgb(110, 231, 183);
-                });
-
+                Log("Wi-Fi beacon started on UDP port " + Protocol.UdpDiscoveryPort);
                 while (_running)
                 {
                     try
@@ -1301,10 +1230,7 @@ namespace AirWaveReceiver
                     Thread.Sleep(1000);
                 }
             }
-            catch (Exception ex)
-            {
-                Log("UDP beacon error: " + ex.Message);
-            }
+            catch (Exception ex) { Log("UDP beacon error: " + ex.Message); }
         }
 
         private void RunUdpListener()
@@ -1322,25 +1248,24 @@ namespace AirWaveReceiver
                     string json = Encoding.UTF8.GetString(data);
                     try
                     {
-                        Dictionary<string, object> msg = _js.Deserialize<Dictionary<string, object>>(json);
-                        if (msg == null || !msg.ContainsKey("app") || Convert.ToString(msg["app"]) != "airwave") continue;
-                        string role = msg.ContainsKey("role") ? Convert.ToString(msg["role"]) : "";
-                        if (role != "sender") continue;
-
-                        string name = msg.ContainsKey("name") ? Convert.ToString(msg["name"]) : "Android Phone";
-                        string ip = remote.Address.ToString();
-                        string key = "wifi:" + ip;
-
-                        lock (_devLock)
+                        using (JsonDocument doc = JsonDocument.Parse(json))
                         {
-                            _devices[key] = new DiscoveredDevice
+                            JsonElement root = doc.RootElement;
+                            if (!root.TryGetProperty("app", out JsonElement appEl) || appEl.GetString() != "airwave") continue;
+                            if (!root.TryGetProperty("role", out JsonElement roleEl) || roleEl.GetString() != "sender") continue;
+                            string name = root.TryGetProperty("name", out JsonElement nEl) ? (nEl.GetString() ?? "Android Phone") : "Android Phone";
+                            string ip = remote.Address.ToString();
+                            lock (_devLock)
                             {
-                                Key = key,
-                                Name = name,
-                                Detail = ip,
-                                ViaWifi = true,
-                                LastSeen = DateTime.Now
-                            };
+                                _devices["wifi:" + ip] = new DiscoveredDevice
+                                {
+                                    Key = "wifi:" + ip,
+                                    Name = name,
+                                    Detail = ip + " (Ready)",
+                                    ViaWifi = true,
+                                    LastSeen = DateTime.Now
+                                };
+                            }
                         }
                     }
                     catch { }
@@ -1355,8 +1280,7 @@ namespace AirWaveReceiver
             {
                 _tcpListener = new TcpListener(IPAddress.Any, Protocol.TcpAudioPort);
                 _tcpListener.Start();
-                Log("Lossless Wi-Fi PCM receiver listening on TCP port " + Protocol.TcpAudioPort);
-
+                Log("Direct Lossless Wi-Fi PCM receiver listening on TCP port " + Protocol.TcpAudioPort);
                 while (_running)
                 {
                     TcpClient client = _tcpListener.AcceptTcpClient();
@@ -1365,13 +1289,10 @@ namespace AirWaveReceiver
                     HandleSenderClient(client);
                 }
             }
-            catch (Exception ex)
-            {
-                if (_running) Log("TCP server error: " + ex.Message);
-            }
+            catch (Exception ex) { if (_running) Log("TCP server error: " + ex.Message); }
         }
 
-        private bool ReadExact(Stream s, byte[] buf, int count)
+        private static bool ReadExact(Stream s, byte[] buf, int count)
         {
             int got = 0;
             while (got < count)
@@ -1388,14 +1309,14 @@ namespace AirWaveReceiver
             _dropCurrentClient = false;
             string remoteIp = ((IPEndPoint)client.Client.RemoteEndPoint).Address.ToString();
             string senderName = remoteIp;
-            Log("Incoming Wi-Fi connection from " + remoteIp);
+            Log("Incoming Direct Wi-Fi stream from " + remoteIp);
 
             try
             {
                 using (client)
                 using (NetworkStream ns = client.GetStream())
                 {
-                    ns.ReadTimeout = 10000;
+                    ns.ReadTimeout = 15000;
                     byte[] hdr = new byte[Protocol.HeaderSize];
                     byte[] payload = new byte[65536];
                     bool accepted = _autoAccept;
@@ -1403,21 +1324,17 @@ namespace AirWaveReceiver
 
                     Queue<byte[]> preBuffer = new Queue<byte[]>();
                     bool preBuffering = true;
+                    int lastSr = 0, lastBits = 0, lastCh = 0;
 
                     while (_running && !_dropCurrentClient)
                     {
                         if (!ReadExact(ns, hdr, Protocol.HeaderSize)) break;
-
                         uint magic = BitConverter.ToUInt32(hdr, 0);
-                        if (magic != Protocol.Magic)
-                        {
-                            Log("Invalid AWLP packet magic — closing connection.");
-                            break;
-                        }
+                        if (magic != Protocol.Magic) break;
+
                         byte bits = hdr[5];
                         byte channels = hdr[6];
                         byte flags = hdr[7];
-                        // Exact 20-byte layout: 0:magic(u32), 4:ver(u8), 5:bits(u8), 6:ch(u8), 7:flags(u8), 8:sr(u32), 12:seq(u32), 16:len(u32)
                         int sampleRate = BitConverter.ToInt32(hdr, 8);
                         int payloadLen = BitConverter.ToInt32(hdr, 16);
 
@@ -1429,11 +1346,18 @@ namespace AirWaveReceiver
 
                         if (flags == Protocol.FlagMeta)
                         {
+                            string trackTitle = "";
                             string json = Encoding.UTF8.GetString(payload, 0, payloadLen);
                             try
                             {
-                                Dictionary<string, object> meta = _js.Deserialize<Dictionary<string, object>>(json);
-                                if (meta != null && meta.ContainsKey("name")) senderName = Convert.ToString(meta["name"]);
+                                using (JsonDocument doc = JsonDocument.Parse(json))
+                                {
+                                    JsonElement root = doc.RootElement;
+                                    if (root.TryGetProperty("name", out JsonElement nEl) && !string.IsNullOrWhiteSpace(nEl.GetString()))
+                                        senderName = nEl.GetString();
+                                    if (root.TryGetProperty("track", out JsonElement tEl) && !string.IsNullOrWhiteSpace(tEl.GetString()))
+                                        trackTitle = tEl.GetString();
+                                }
                             }
                             catch { }
 
@@ -1446,7 +1370,7 @@ namespace AirWaveReceiver
                                     this.Invoke(new Action(delegate
                                     {
                                         dr = MessageBox.Show(
-                                            "Allow '" + senderName + "' (" + remoteIp + ") to stream lossless audio to this laptop?",
+                                            "Allow '" + senderName + "' (" + remoteIp + ") to play lossless audio on this speaker?",
                                             "AirWave Connection Request",
                                             MessageBoxButtons.YesNo,
                                             MessageBoxIcon.Question);
@@ -1458,38 +1382,31 @@ namespace AirWaveReceiver
                                 ns.Write(reply, 0, reply.Length);
                                 ns.Flush();
 
-                                if (!accepted)
-                                {
-                                    Log("Connection declined for " + senderName);
-                                    break;
-                                }
-
+                                if (!accepted) { Log("Connection declined for " + senderName); break; }
                                 _activeSenderName = senderName;
                                 _activeSenderIp = remoteIp;
-                                Log("Connected: " + senderName + " (" + remoteIp + ")");
-                                lock (_devLock)
-                                {
-                                    string key = "wifi:" + remoteIp;
-                                    _devices[key] = new DiscoveredDevice
-                                    {
-                                        Key = key,
-                                        Name = senderName,
-                                        Detail = remoteIp + " (Streaming)",
-                                        ViaWifi = true,
-                                        LastSeen = DateTime.Now
-                                    };
-                                }
-                                UiInvoke(delegate
-                                {
-                                    _statusPill.Text = "LIVE";
-                                    _statusPill.BackColor = ColEmeraldDark;
-                                    _statusPill.ForeColor = Color.FromArgb(110, 231, 183);
-                                    _heroTitle.Text = "Playing from " + senderName;
-                                    _heroTitle.ForeColor = Color.FromArgb(110, 231, 183);
-                                    _heroSub.Text = "Streaming uncompressed lossless PCM over Wi-Fi from " + remoteIp;
-                                    _disconnectBtn.Enabled = true;
-                                });
+                                Log("Direct Wi-Fi connected: " + senderName + (string.IsNullOrEmpty(trackTitle) ? "" : " — " + trackTitle));
                             }
+                            else if (!string.IsNullOrEmpty(trackTitle))
+                            {
+                                _activeFormat = "DIRECT PCM  ·  " + trackTitle;
+                                Log("Now playing: " + trackTitle);
+                                preBuffering = true;
+                                preBuffer.Clear();
+                            }
+
+                            lock (_devLock)
+                            {
+                                _devices["wifi:" + remoteIp] = new DiscoveredDevice
+                                {
+                                    Key = "wifi:" + remoteIp,
+                                    Name = senderName,
+                                    Detail = string.IsNullOrEmpty(trackTitle) ? remoteIp + " (Streaming)" : trackTitle,
+                                    ViaWifi = true,
+                                    LastSeen = DateTime.Now
+                                };
+                            }
+                            UiInvoke(RefreshStatusAndLists);
                             continue;
                         }
 
@@ -1498,13 +1415,16 @@ namespace AirWaveReceiver
                         if (channels != 1 && channels != 2) continue;
                         if (sampleRate < 8000 || sampleRate > 192000) continue;
 
-                        if (!_player.IsOpen || _player.ActiveSampleRate != sampleRate || _player.ActiveChannels != channels)
+                        if (lastSr != sampleRate || lastBits != bits || lastCh != channels || !_player.IsOpen)
                         {
                             if (_player.EnsureOpen(sampleRate, bits, channels))
                             {
+                                lastSr = sampleRate;
+                                lastBits = bits;
+                                lastCh = channels;
                                 string chText = channels == 1 ? "Mono" : "Stereo";
                                 _activeFormat = string.Format("LOSSLESS PCM  ·  {0}-bit / {1:0.#} kHz  ·  {2}", bits, sampleRate / 1000.0, chText);
-                                Log("Audio stream active: " + _activeFormat);
+                                Log("Direct stream active: " + _activeFormat);
                                 if (_recordEnabled)
                                 {
                                     Directory.CreateDirectory(_recordingsDir);
@@ -1518,14 +1438,8 @@ namespace AirWaveReceiver
                         Interlocked.Add(ref _bytesSinceLastStat, payloadLen);
                         Interlocked.Increment(ref _totalPackets);
 
-                        if (_recordEnabled && _recorder.IsRecording)
-                        {
-                            _recorder.WritePcm(payload, 0, payloadLen);
-                        }
-                        else if (!_recordEnabled && _recorder.IsRecording)
-                        {
-                            _recorder.Stop();
-                        }
+                        if (_recordEnabled && _recorder.IsRecording) _recorder.WritePcm(payload, 0, payloadLen);
+                        else if (!_recordEnabled && _recorder.IsRecording) _recorder.Stop();
 
                         if (preBuffering)
                         {
@@ -1549,28 +1463,16 @@ namespace AirWaveReceiver
                     }
                 }
             }
-            catch (Exception ex)
-            {
-                if (_running && !_dropCurrentClient) Log("Stream ended: " + ex.Message);
-            }
+            catch (Exception ex) { if (_running && !_dropCurrentClient) Log("Direct stream ended: " + ex.Message); }
             finally
             {
                 _recorder.Stop();
                 _player.Close();
                 _activeSenderName = "";
                 _activeSenderIp = "";
-                _activeFormat = "LOSSLESS PCM READY  ·  16 / 24-BIT";
-                Log("Disconnected from " + senderName);
-                UiInvoke(delegate
-                {
-                    _statusPill.Text = "LISTENING";
-                    _statusPill.BackColor = Color.FromArgb(12, 45, 66);
-                    _statusPill.ForeColor = ColCyan;
-                    _heroTitle.Text = "Waiting for Phone to Connect…";
-                    _heroTitle.ForeColor = ColText;
-                    _heroSub.Text = "Open AirWave Sender on your phone and tap " + _pcName;
-                    _disconnectBtn.Enabled = false;
-                });
+                _activeFormat = "Ready — Wi-Fi Lossless & Bluetooth Speaker";
+                Log("Direct Wi-Fi disconnected from " + senderName);
+                UiInvoke(RefreshStatusAndLists);
             }
         }
 
@@ -1579,86 +1481,175 @@ namespace AirWaveReceiver
             try
             {
                 string ps =
-                    "Remove-NetFirewallRule -DisplayName 'AirWave Receiver' -ErrorAction SilentlyContinue; " +
+                    "Remove-NetFirewallRule -DisplayName 'AirWave Receiver','AirWave Discovery','AirWave DLNA','AirWave SSDP' -ErrorAction SilentlyContinue; " +
                     "New-NetFirewallRule -DisplayName 'AirWave Receiver' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 48911 -Profile Private; " +
-                    "New-NetFirewallRule -DisplayName 'AirWave Discovery' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 48910 -Profile Private";
-                ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = "powershell.exe";
-                psi.Arguments = "-NoProfile -Command \"" + ps + "\"";
-                psi.Verb = "runas";
-                psi.UseShellExecute = true;
-                Process.Start(psi);
-                Log("Requested Windows Firewall permission for ports 48910/UDP & 48911/TCP.");
+                    "New-NetFirewallRule -DisplayName 'AirWave DLNA' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 48912 -Profile Private; " +
+                    "New-NetFirewallRule -DisplayName 'AirWave Discovery' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 48910 -Profile Private; " +
+                    "New-NetFirewallRule -DisplayName 'AirWave SSDP' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 1900 -Profile Private";
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    Arguments = "-NoProfile -Command \"" + ps + "\"",
+                    Verb = "runas",
+                    UseShellExecute = true
+                });
+                Log("Requested Windows Firewall access (TCP 48911/48912, UDP 48910/1900).");
             }
-            catch (Exception ex)
-            {
-                Log("Firewall prompt canceled: " + ex.Message);
-            }
+            catch (Exception ex) { Log("Firewall prompt canceled: " + ex.Message); }
         }
 
         private void OnUiTick(object sender, EventArgs e)
         {
             long bytes = Interlocked.Exchange(ref _bytesSinceLastStat, 0);
             double mbps = (bytes * 8.0) / 1000000.0;
-            _formatPill.Text = _activeFormat;
-            _statsLabel.Text = string.Format("Wi-Fi IP: {0}:{1}  ·  {2:0.00} Mbps  ·  {3} pkts",
-                DetectLocalIp(), Protocol.TcpAudioPort, mbps, Interlocked.Read(ref _totalPackets));
+            _statsLabel.Text = string.Format("Wi-Fi IP: {0}  ·  PCM :{1}  ·  DLNA :{2}  ·  {3:0.00} Mbps  ·  {4} pkts",
+                DetectLocalIp(), Protocol.TcpAudioPort, DlnaRenderer.HttpPort, mbps, Interlocked.Read(ref _totalPackets));
+            RefreshStatusAndLists();
+        }
 
-            if (_btBeacon != null && _btBeacon.IsActive)
+        private void RefreshStatusAndLists()
+        {
+            if (this.IsDisposed) return;
+
+            bool directLive = !string.IsNullOrEmpty(_activeSenderName);
+            bool dlnaLive = _dlna != null && _dlna.HasActiveTrack;
+            bool btLive = _btSpeaker != null && _btSpeaker.HasActiveConnection;
+
+            if (directLive)
             {
-                _btPill.Text = "Bluetooth Beacon: LIVE (SDP)";
-                _btPill.ForeColor = Color.FromArgb(110, 231, 183);
+                _statusPill.Text = "WI-FI PCM LIVE";
+                _statusPill.BackColor = ColEmeraldDark;
+                _statusPill.ForeColor = Color.FromArgb(110, 231, 183);
+                _heroTitle.Text = "Playing from " + _activeSenderName;
+                _heroTitle.ForeColor = Color.FromArgb(110, 231, 183);
+                _heroSub.Text = "Lossless uncompressed PCM over Wi-Fi (" + _activeSenderIp + ") — phone silent";
+                _formatPill.Text = _activeFormat;
+                _disconnectBtn.Enabled = true;
+                _playPauseBtn.Enabled = false;
+            }
+            else if (dlnaLive)
+            {
+                string st = _dlna.TransportState;
+                _statusPill.Text = st == "PLAYING" ? "DLNA PLAYING" : (st == "PAUSED_PLAYBACK" ? "DLNA PAUSED" : "DLNA READY");
+                _statusPill.BackColor = ColEmeraldDark;
+                _statusPill.ForeColor = Color.FromArgb(110, 231, 183);
+                _heroTitle.Text = string.IsNullOrEmpty(_dlna.TrackTitle) ? "Wi-Fi DLNA Stream" : _dlna.TrackTitle;
+                _heroTitle.ForeColor = Color.FromArgb(110, 231, 183);
+                _heroSub.Text = string.IsNullOrEmpty(_dlna.TrackArtist)
+                    ? "Streaming directly over Wi-Fi via DLNA — phone silent"
+                    : _dlna.TrackArtist + "  ·  DLNA Lossless Wi-Fi — phone silent";
+                _formatPill.Text = "DLNA LOSSLESS WI-FI  ·  " + st;
+                _disconnectBtn.Enabled = true;
+                _playPauseBtn.Enabled = true;
+            }
+            else if (btLive)
+            {
+                _statusPill.Text = "BT SPEAKER LIVE";
+                _statusPill.BackColor = Color.FromArgb(12, 45, 66);
+                _statusPill.ForeColor = ColCyan;
+                _heroTitle.Text = "Bluetooth Speaker: " + _btSpeaker.ActiveDeviceName;
+                _heroTitle.ForeColor = ColCyan;
+                _heroSub.Text = "All phone apps (Spotify, YouTube, etc.) play here — phone speaker silent";
+                _formatPill.Text = "NATIVE BLUETOOTH A2DP SINK  ·  ALL APPS";
+                _disconnectBtn.Enabled = true;
+                _playPauseBtn.Enabled = false;
             }
             else
             {
-                _btPill.Text = "Bluetooth Beacon: Standby / Off";
+                _statusPill.Text = "READY";
+                _statusPill.BackColor = Color.FromArgb(12, 45, 66);
+                _statusPill.ForeColor = ColCyan;
+                _heroTitle.Text = "Waiting for Phone Audio…";
+                _heroTitle.ForeColor = ColText;
+                _heroSub.Text = "Connect Bluetooth Speaker (all apps)  OR  cast over Wi-Fi to AirWave Lossless (" + _pcName + ")";
+                _formatPill.Text = "BLUETOOTH A2DP + WI-FI LOSSLESS (DLNA & DIRECT PCM)";
+                _disconnectBtn.Enabled = false;
+                _playPauseBtn.Enabled = false;
+            }
+
+            _wifiPill.Text = "Wi-Fi Lossless: LIVE (" + DetectLocalIp() + ")";
+            _wifiPill.ForeColor = Color.FromArgb(110, 231, 183);
+
+            if (_btSpeaker != null && _btSpeaker.IsSupported)
+            {
+                _btPill.Text = btLive ? "Bluetooth Speaker: CONNECTED" : "Bluetooth Speaker: READY";
+                _btPill.ForeColor = btLive ? Color.FromArgb(110, 231, 183) : ColCyan;
+            }
+            else
+            {
+                _btPill.Text = "Bluetooth Speaker: Unavailable";
                 _btPill.ForeColor = ColAmber;
             }
 
-            RenderDeviceList();
-        }
+            // Refresh Bluetooth paired devices list only when contents change (avoids click flicker)
+            if (_btSpeaker != null)
+            {
+                List<BluetoothSinkDevice> btDevs = _btSpeaker.SnapshotDevices();
+                StringBuilder sigBuilder = new StringBuilder();
+                foreach (BluetoothSinkDevice d in btDevs)
+                    sigBuilder.Append(d.Id).Append('|').Append(d.Name).Append('|').Append(d.StateText).Append('\n');
+                string newSig = sigBuilder.ToString();
+                if (!string.Equals(_btList.Tag as string, newSig, StringComparison.Ordinal))
+                {
+                    string selectedId = _btList.SelectedItems.Count > 0 ? (_btList.SelectedItems[0].Tag as string) : null;
+                    _btList.BeginUpdate();
+                    _btList.Items.Clear();
+                    foreach (BluetoothSinkDevice d in btDevs)
+                    {
+                        ListViewItem item = new ListViewItem(d.Name) { Tag = d.Id };
+                        item.SubItems.Add(d.StateText);
+                        if (d.Id == selectedId) item.Selected = true;
+                        _btList.Items.Add(item);
+                    }
+                    _btList.Tag = newSig;
+                    _btList.EndUpdate();
+                }
+            }
 
-        private void RenderDeviceList()
-        {
-            List<DiscoveredDevice> snapshot = new List<DiscoveredDevice>();
+            // Refresh Wi-Fi devices list
+            List<DiscoveredDevice> wifiSnap = new List<DiscoveredDevice>();
             lock (_devLock)
             {
                 List<string> stale = new List<string>();
-                foreach (KeyValuePair<string, DiscoveredDevice> kv in _devices)
+                foreach (var kv in _devices)
                 {
-                    if (kv.Value.ViaWifi && !kv.Value.ViaBluetooth && (DateTime.Now - kv.Value.LastSeen).TotalSeconds > 15)
-                    {
+                    if ((DateTime.Now - kv.Value.LastSeen).TotalSeconds > 15 && kv.Value.Name != _activeSenderName)
                         stale.Add(kv.Key);
-                    }
                     else
-                    {
-                        snapshot.Add(kv.Value);
-                    }
+                        wifiSnap.Add(kv.Value);
                 }
                 foreach (string k in stale) _devices.Remove(k);
             }
 
-            _deviceList.BeginUpdate();
-            _deviceList.Items.Clear();
-            foreach (DiscoveredDevice d in snapshot)
+            _wifiList.BeginUpdate();
+            _wifiList.Items.Clear();
+            if (dlnaLive)
             {
-                string via = (d.ViaBluetooth && d.ViaWifi) ? "BT + Wi-Fi" : (d.ViaWifi ? "Wi-Fi" : "Bluetooth");
-                ListViewItem item = new ListViewItem(d.Name);
-                item.SubItems.Add(via);
-                item.SubItems.Add(d.Detail);
-                _deviceList.Items.Add(item);
+                ListViewItem dlnaItem = new ListViewItem(_dlna.TrackTitle);
+                dlnaItem.SubItems.Add("DLNA Wi-Fi");
+                dlnaItem.SubItems.Add(string.IsNullOrEmpty(_dlna.TrackArtist) ? _dlna.TransportState : _dlna.TrackArtist);
+                _wifiList.Items.Add(dlnaItem);
             }
-            _deviceList.EndUpdate();
+            foreach (DiscoveredDevice d in wifiSnap)
+            {
+                ListViewItem item = new ListViewItem(d.Name);
+                item.SubItems.Add("Direct Wi-Fi PCM");
+                item.SubItems.Add(d.Detail);
+                _wifiList.Items.Add(item);
+            }
+            _wifiList.EndUpdate();
         }
 
         private void OnClosing(object sender, FormClosingEventArgs e)
         {
             _running = false;
             _dropCurrentClient = true;
-            try { if (_btBeacon != null) _btBeacon.Stop(); } catch { }
-            try { if (_tcpListener != null) _tcpListener.Stop(); } catch { }
-            try { if (_udpBroadcaster != null) _udpBroadcaster.Close(); } catch { }
-            try { if (_udpListener != null) _udpListener.Close(); } catch { }
+            try { _dlna?.Dispose(); } catch { }
+            try { _btSpeaker?.Dispose(); } catch { }
+            try { _btBeacon?.Stop(); } catch { }
+            try { _tcpListener?.Stop(); } catch { }
+            try { _udpBroadcaster?.Close(); } catch { }
+            try { _udpListener?.Close(); } catch { }
             _recorder.Dispose();
             _player.Dispose();
         }
