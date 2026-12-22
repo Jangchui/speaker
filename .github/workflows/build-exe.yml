@@ -1,4 +1,4 @@
-name: Build Portable Windows EXE
+name: Build Portable Windows EXE & Android APK
 
 on:
   push:
@@ -10,68 +10,104 @@ permissions:
   contents: write
 
 jobs:
-  build-windows-exe:
+  build-windows-receiver:
     runs-on: windows-latest
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Compile portable AirWaveWirelessSpeaker.exe (csc.exe)
+      - name: Compile portable AirWaveReceiver.exe (BT + Wi-Fi lossless speaker)
         shell: pwsh
         run: |
           $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
           if (-not (Test-Path $csc)) {
             $csc = "$env:WINDIR\Microsoft.NET\Framework\v4.0.30319\csc.exe"
           }
-          if (-not (Test-Path $csc)) {
-            throw "Could not locate Windows .NET Framework csc.exe"
-          }
           New-Item -ItemType Directory -Force -Path build_out | Out-Null
-          & $csc /nologo /optimize+ /target:winexe /out:"build_out\AirWaveWirelessSpeaker.exe" `
+          & $csc /nologo /optimize+ /target:winexe /out:"build_out\AirWaveReceiver.exe" `
             /r:System.dll `
             /r:System.Core.dll `
             /r:System.Drawing.dll `
             /r:System.Windows.Forms.dll `
-            /r:System.IO.Compression.FileSystem.dll `
             /r:System.Web.Extensions.dll `
-            "windows_app\AirWaveWirelessSpeaker.cs"
+            "receiver_win\AirWaveReceiver.cs"
           if ($LASTEXITCODE -ne 0) {
-            throw "csc.exe failed with exit code $LASTEXITCODE"
+            throw "AirWaveReceiver.cs failed with exit code $LASTEXITCODE"
           }
-          Get-Item "build_out\AirWaveWirelessSpeaker.exe" | Format-List Name, Length, FullName
+          Get-Item "build_out\AirWaveReceiver.exe" | Format-List Name, Length
 
-      - name: Upload portable EXE artifact
+      - name: Upload Windows Receiver artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AirWaveWirelessSpeaker-Windows
-          path: build_out/AirWaveWirelessSpeaker.exe
+          name: AirWaveReceiver-Windows
+          path: build_out/AirWaveReceiver.exe
           if-no-files-found: error
 
-      - name: Publish GitHub Release (on main push or v* tag)
-        if: github.event_name == 'push'
-        shell: pwsh
+  build-android-sender:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build AirWaveSender.apk
+        working-directory: android_app
+        run: |
+          gradle assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk ../AirWaveSender.apk
+          ls -lh ../AirWaveSender.apk
+
+      - name: Upload Android Sender artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirWaveSender-Android
+          path: AirWaveSender.apk
+          if-no-files-found: error
+
+  publish-release:
+    needs: [ build-windows-receiver, build-android-sender ]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Windows Receiver
+        uses: actions/download-artifact@v4
+        with:
+          name: AirWaveReceiver-Windows
+          path: release_assets
+
+      - name: Download Android Sender
+        uses: actions/download-artifact@v4
+        with:
+          name: AirWaveSender-Android
+          path: release_assets
+
+      - name: List assets
+        run: ls -lh release_assets
+
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = if ($env:GITHUB_REF -like "refs/tags/*") {
-            $env:GITHUB_REF -replace '^refs/tags/', ''
-          } else {
-            "latest"
-          }
-          if ($tag -eq "latest") {
-            gh release view latest *> $null
-            if ($LASTEXITCODE -eq 0) {
-              gh release upload latest "build_out\AirWaveWirelessSpeaker.exe" --clobber
-            } else {
-              gh release create latest "build_out\AirWaveWirelessSpeaker.exe" `
-                --title "AirWave Wireless Speaker (Latest Portable EXE)" `
-                --notes "Portable Windows executable built automatically by GitHub Actions. Download AirWaveWirelessSpeaker.exe, double-click it, click 'Download Portable scrcpy' on first launch, pair your Android phone once, and click Start Speaker." `
-                --latest
-            }
-          } else {
-            gh release create $tag "build_out\AirWaveWirelessSpeaker.exe" `
-              --title "AirWave Wireless Speaker $tag" `
-              --notes "Portable Windows executable built automatically by GitHub Actions." `
+          TAG="latest"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          fi
+          NOTES="AirWave Lossless Wireless Speaker (Bluetooth Discovery + Lossless PCM over Wi-Fi).\n\n1. Windows laptop: Run AirWaveReceiver.exe (portable, no install needed).\n2. Android phone: Install & open AirWaveSender.apk.\n3. Phone auto-discovers your laptop via Bluetooth & Wi-Fi -> tap your laptop -> Start Streaming."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release_assets/AirWaveReceiver.exe release_assets/AirWaveSender.apk --clobber
+          else
+            gh release create "$TAG" release_assets/AirWaveReceiver.exe release_assets/AirWaveSender.apk \
+              --title "AirWave Lossless Speaker (Windows EXE + Android APK)" \
+              --notes "$(printf "$NOTES")" \
               --latest
-          }
+          fi
