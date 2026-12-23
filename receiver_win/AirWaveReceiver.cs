@@ -152,7 +152,6 @@ namespace AirWaveReceiver
 
         private readonly string _pcName;
         private BluetoothSpeakerManager _btSpeaker;
-        private BluetoothVolumeSyncServer _volSyncServer;
         private NotifyIcon _trayIcon;
         private bool _forceExit = false;
 
@@ -160,7 +159,6 @@ namespace AirWaveReceiver
         private Label _heroTitle;
         private Label _heroSub;
         private Label _codecPill;
-        private Label _volSyncLabel;
         private ListView _btList;
         private Button _connectBtn;
         private Button _disconnectBtn;
@@ -175,7 +173,6 @@ namespace AirWaveReceiver
         private System.Windows.Forms.Timer _reconnectTimer;
         private int _lastVol = -1;
         private bool _lastMuted = false;
-        private DateTime _suppressVolEchoUntil = DateTime.MinValue;
 
         public MainForm()
         {
@@ -188,8 +185,8 @@ namespace AirWaveReceiver
         private void BuildUi()
         {
             this.Text = "AirWave — Windows Bluetooth Speaker";
-            this.Size = new Size(700, 640);
-            this.MinimumSize = new Size(640, 580);
+            this.Size = new Size(700, 620);
+            this.MinimumSize = new Size(640, 560);
             this.StartPosition = FormStartPosition.CenterScreen;
             this.BackColor = ColBg;
             this.ForeColor = ColText;
@@ -365,7 +362,7 @@ namespace AirWaveReceiver
             y += 176;
 
             // Windows Master Volume Card
-            Panel volCard = CreateCard(pad, y, w, 98, "Synced Volume (Phone Hardware Buttons ↔ AirWave Slider ↔ Windows)");
+            Panel volCard = CreateCard(pad, y, w, 78, "Windows Speaker Volume");
             volCard.Controls.Add(new Label { Text = "Volume", ForeColor = ColDim, AutoSize = true, Location = new Point(14, 46) });
 
             _volBar = new TrackBar
@@ -382,11 +379,9 @@ namespace AirWaveReceiver
             _volBar.Scroll += delegate
             {
                 int v = _volBar.Value;
-                _suppressVolEchoUntil = DateTime.UtcNow.AddMilliseconds(500);
                 _lastVol = v;
                 _volVal.Text = v + "%";
                 WindowsMasterVolume.TrySet(v, _lastMuted);
-                _volSyncServer?.SendVolume(v, _lastMuted);
             };
             volCard.Controls.Add(_volBar);
 
@@ -407,36 +402,14 @@ namespace AirWaveReceiver
             _muteBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             _muteBtn.Click += delegate
             {
-                _suppressVolEchoUntil = DateTime.UtcNow.AddMilliseconds(500);
                 _lastMuted = !_lastMuted;
                 UpdateMuteUi();
                 WindowsMasterVolume.TrySet(_volBar.Value, _lastMuted);
-                _volSyncServer?.SendVolume(_volBar.Value, _lastMuted);
             };
             volCard.Controls.Add(_muteBtn);
 
-            bool absVolDisabled = IsWindowsAbsoluteVolumeDisabled();
-            _volSyncLabel = new Label
-            {
-                Text = "Volume Sync (BT): Waiting for AirWaveVolumeSync.apk on phone…",
-                ForeColor = ColFaint,
-                Font = new Font("Segoe UI", 7.6f),
-                AutoSize = true,
-                Location = new Point(14, 74)
-            };
-            volCard.Controls.Add(_volSyncLabel);
-
-            if (absVolDisabled)
-            {
-                Button fixAbsBtn = MakeButton("Enable Abs Vol", Color.FromArgb(69, 26, 3), ColAmber, 114, 22);
-                fixAbsBtn.Location = new Point(w - 128, 71);
-                fixAbsBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-                fixAbsBtn.Click += delegate { EnableWindowsAbsoluteVolume(); };
-                volCard.Controls.Add(fixAbsBtn);
-            }
-
             this.Controls.Add(volCard);
-            y += 108;
+            y += 88;
 
             // Activity Log Card
             Panel logCard = CreateCard(pad, y, w, 120, "Activity Log");
@@ -590,73 +563,9 @@ namespace AirWaveReceiver
             Log("AirWave Bluetooth Speaker started on " + _pcName + " (standalone EXE — no phone app needed).");
             Log("Codec: Windows Bluetooth stack auto-negotiates best available (aptX Classic / AAC / SBC).");
             Log("Note: aptX Lossless is not natively supported by Windows' built-in Bluetooth A2DP Sink stack.");
-            if (IsWindowsAbsoluteVolumeDisabled())
-            {
-                Log("WARNING: DisableAbsoluteVolume=1 in Windows Registry — click 'Enable Abs Vol' and restart Windows.");
-            }
-            _btSpeaker = new BluetoothSpeakerManager(
-                Log,
-                () => UiInvoke(RefreshUi),
-                onPolicyChanged: () => _volSyncServer?.DisconnectClients());
+            _btSpeaker = new BluetoothSpeakerManager(Log, () => UiInvoke(RefreshUi));
             _btSpeaker.Start();
-            _volSyncServer = new BluetoothVolumeSyncServer(
-                _pcName,
-                ApplyRemoteVolume,
-                () => UiInvoke(RefreshUi),
-                Log,
-                hasAllowedDevice: () => _btSpeaker != null && _btSpeaker.HasAllowedDevice);
-            _volSyncServer.Start();
             OnVolumeTick(null, EventArgs.Empty);
-        }
-
-        private void ApplyRemoteVolume(int vol, bool muted)
-        {
-            int clamped = Math.Max(0, Math.Min(100, vol));
-            _suppressVolEchoUntil = DateTime.UtcNow.AddMilliseconds(500);
-            _lastVol = clamped;
-            _lastMuted = muted;
-            WindowsMasterVolume.TrySet(clamped, muted);
-            UiInvoke(delegate
-            {
-                if (this.IsDisposed) return;
-                _volBar.Value = Math.Max(_volBar.Minimum, Math.Min(_volBar.Maximum, clamped));
-                _volVal.Text = clamped + "%";
-                UpdateMuteUi();
-            });
-        }
-
-        private bool IsWindowsAbsoluteVolumeDisabled()
-        {
-            try
-            {
-                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(
-                    @"SYSTEM\CurrentControlSet\Control\Bluetooth\Audio\AVRCP\CT", false))
-                {
-                    if (key == null) return false;
-                    object val = key.GetValue("DisableAbsoluteVolume");
-                    if (val is int i) return i != 0;
-                }
-            }
-            catch { }
-            return false;
-        }
-
-        private void EnableWindowsAbsoluteVolume()
-        {
-            try
-            {
-                string cmd = "reg add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Bluetooth\\Audio\\AVRCP\\CT\" " +
-                             "/v DisableAbsoluteVolume /t REG_DWORD /d 0 /f";
-                Process.Start(new ProcessStartInfo
-                {
-                    FileName = "cmd.exe",
-                    Arguments = "/c " + cmd,
-                    Verb = "runas",
-                    UseShellExecute = true
-                });
-                Log("Requested DisableAbsoluteVolume=0. Restart Windows (or Bluetooth Support Service) and reconnect phone.");
-            }
-            catch (Exception ex) { Log("Absolute Volume update canceled: " + ex.Message); }
         }
 
         private void UpdateMuteUi()
@@ -669,7 +578,6 @@ namespace AirWaveReceiver
         private void OnVolumeTick(object sender, EventArgs e)
         {
             if (this.IsDisposed) return;
-            if (DateTime.UtcNow < _suppressVolEchoUntil) return;
             if (!WindowsMasterVolume.TryGet(out int vol, out bool muted)) return;
             if (vol != _lastVol || muted != _lastMuted)
             {
@@ -678,7 +586,6 @@ namespace AirWaveReceiver
                 _volBar.Value = Math.Max(_volBar.Minimum, Math.Min(_volBar.Maximum, vol));
                 _volVal.Text = vol + "%";
                 UpdateMuteUi();
-                _volSyncServer?.SendVolume(vol, muted);
             }
         }
 
@@ -726,20 +633,6 @@ namespace AirWaveReceiver
                 _heroTitle.ForeColor = ColAmber;
                 _heroSub.Text = "Strict mode: select a phone below and click 'Allow & Play' to allow it.";
                 if (_trayIcon != null) _trayIcon.Text = "AirWave — Locked (No Device Allowed)";
-            }
-
-            if (_volSyncLabel != null && _volSyncServer != null)
-            {
-                if (_volSyncServer.IsConnected)
-                {
-                    _volSyncLabel.Text = "Volume Sync (BT): SYNCED with " + _volSyncServer.ConnectedPhoneName;
-                    _volSyncLabel.ForeColor = Color.FromArgb(110, 231, 183);
-                }
-                else
-                {
-                    _volSyncLabel.Text = "Volume Sync (BT): Waiting for AirWaveVolumeSync.apk on phone…";
-                    _volSyncLabel.ForeColor = ColFaint;
-                }
             }
 
             List<BluetoothSinkDevice> devs = _btSpeaker.SnapshotDevices();
@@ -811,7 +704,6 @@ namespace AirWaveReceiver
 
             try { _volTimer?.Stop(); } catch { }
             try { _reconnectTimer?.Stop(); } catch { }
-            try { _volSyncServer?.Dispose(); } catch { }
             try { _btSpeaker?.Dispose(); } catch { }
             if (_trayIcon != null)
             {

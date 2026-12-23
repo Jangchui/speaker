@@ -1,4 +1,4 @@
-name: Build Windows Bluetooth Speaker EXE & Volume Sync APK
+name: Build Portable Windows Bluetooth Speaker EXE
 
 on:
   push:
@@ -49,39 +49,8 @@ jobs:
           path: build_out/AirWaveReceiver.exe
           if-no-files-found: error
 
-  build-android-volume-sync:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - name: Set up Gradle 8.9
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
-
-      - name: Build minified AirWaveVolumeSync.apk
-        working-directory: android_volume_sync
-        run: |
-          gradle assembleRelease --no-daemon
-          cp app/build/outputs/apk/release/app-release.apk ../AirWaveVolumeSync.apk
-          ls -lh ../AirWaveVolumeSync.apk
-
-      - name: Upload Android Volume Sync artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: AirWaveVolumeSync-Android
-          path: AirWaveVolumeSync.apk
-          if-no-files-found: error
-
   publish-release:
-    needs: [ build-windows-receiver, build-android-volume-sync ]
+    needs: [ build-windows-receiver ]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
@@ -89,12 +58,6 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: AirWaveReceiver-Windows
-          path: release_assets
-
-      - name: Download Android Volume Sync APK
-        uses: actions/download-artifact@v4
-        with:
-          name: AirWaveVolumeSync-Android
           path: release_assets
 
       - name: List assets
@@ -109,12 +72,12 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
           fi
-          NOTES="AirWave 3.1 — Compressed Windows Bluetooth A2DP Speaker EXE (strict single-device control) + Minified Bluetooth Volume Sync APK.\n\n1. AirWaveReceiver.exe (Windows): Pair your phone once in Windows Bluetooth Settings, select it, and click 'Allow & Play'. Strictly ONE device allowed at a time; all others are blocked.\n2. AirWaveVolumeSync.apk (Android, optional): Minified Bluetooth RFCOMM volume-sync helper (no audio, no RECORD_AUDIO, no MediaProjection, no Internet)."
+          NOTES="AirWave 3.2 — Standalone Compressed Windows Bluetooth A2DP Speaker EXE.\n\n1. Run AirWaveReceiver.exe on Windows 10 (2004+) or Windows 11.\n2. Pair your phone once in Windows Bluetooth Settings.\n3. Select your phone in AirWave and click 'Allow & Play' — strictly ONE device is allowed at a time; all others are blocked.\n4. All phone apps play through Windows with phone speaker silent and zero recording prompts."
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release_assets/AirWaveReceiver.exe release_assets/AirWaveVolumeSync.apk --clobber
+            gh release upload "$TAG" release_assets/AirWaveReceiver.exe --clobber
           else
-            gh release create "$TAG" release_assets/AirWaveReceiver.exe release_assets/AirWaveVolumeSync.apk \
-              --title "AirWave 3.1 — Windows BT Speaker EXE + Volume Sync APK" \
+            gh release create "$TAG" release_assets/AirWaveReceiver.exe \
+              --title "AirWave 3.2 — Windows Bluetooth Speaker EXE" \
               --notes "$(printf "$NOTES")" \
               --latest
           fi

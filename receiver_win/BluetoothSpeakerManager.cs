@@ -34,7 +34,6 @@ namespace AirWaveReceiver
         private readonly string _policyPath;
         private readonly Action<string> _log;
         private readonly Action _onChanged;
-        private readonly Action _onPolicyChanged;
         private readonly object _lock = new object();
 
         private readonly Dictionary<string, BluetoothSinkDevice> _devices = new Dictionary<string, BluetoothSinkDevice>();
@@ -60,11 +59,10 @@ namespace AirWaveReceiver
         public string ActiveDeviceName { get { lock (_lock) { return _activeDeviceName; } } }
         public bool HasActiveConnection { get { lock (_lock) { return !string.IsNullOrEmpty(_activeDeviceId); } } }
 
-        public BluetoothSpeakerManager(Action<string> log, Action onChanged, Action onPolicyChanged = null)
+        public BluetoothSpeakerManager(Action<string> log, Action onChanged)
         {
             _log = log;
             _onChanged = onChanged;
-            _onPolicyChanged = onPolicyChanged;
 
             string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
             string dir = Path.Combine(appData, "AirWaveBluetoothSpeaker");
@@ -236,7 +234,6 @@ namespace AirWaveReceiver
                 }
             }
 
-            try { _onPolicyChanged?.Invoke(); } catch { }
             NotifyChanged();
             await ConnectAsync(id, quietIfOffline: false);
         }
@@ -271,7 +268,6 @@ namespace AirWaveReceiver
             }
 
             _log("BLOCKED '" + name + "'" + (wasAllowed ? " — no device is allowed to play until you select one." : "."));
-            try { _onPolicyChanged?.Invoke(); } catch { }
             NotifyChanged();
         }
 
@@ -297,7 +293,6 @@ namespace AirWaveReceiver
                 UpdateActiveLocked();
             }
             _log("BLOCKED ALL devices — select a device and click 'Allow & Play' to allow playback.");
-            try { _onPolicyChanged?.Invoke(); } catch { }
             NotifyChanged();
         }
 
