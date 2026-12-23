@@ -30,8 +30,148 @@ namespace AirWaveReceiver
         public const byte FlagAudio = 0;
         public const byte FlagMeta = 1;
         public const byte FlagPing = 2;
+        public const byte FlagVolume = 3;
         public const int HeaderSize = 20;
         public static readonly Guid BtServiceGuid = new Guid("8d9d2b50-8f4d-4d6e-9d8a-7f1e6b3c2a10");
+
+        public static byte[] BuildHeader(byte bits, byte channels, byte flags, int sampleRate, int seq, int payloadLen)
+        {
+            byte[] buf = new byte[HeaderSize];
+            Buffer.BlockCopy(BitConverter.GetBytes(Magic), 0, buf, 0, 4);
+            buf[4] = Version;
+            buf[5] = bits;
+            buf[6] = channels;
+            buf[7] = flags;
+            Buffer.BlockCopy(BitConverter.GetBytes(sampleRate), 0, buf, 8, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(seq), 0, buf, 12, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(payloadLen), 0, buf, 16, 4);
+            return buf;
+        }
+    }
+
+    // =========================================================================
+    // Windows Core Audio Master Volume Helper (COM IAudioEndpointVolume)
+    // Exact vtable order (slots 0..12 after IUnknown) from endpointvolume.h
+    // =========================================================================
+    public static class WindowsMasterVolume
+    {
+        [ComImport]
+        [Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+        private class MMDeviceEnumeratorComObject { }
+
+        [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IMMDeviceEnumerator
+        {
+            [PreserveSig]
+            int EnumAudioEndpoints(int dataFlow, int dwStateMask, [MarshalAs(UnmanagedType.IUnknown)] out object ppDevices);
+
+            [PreserveSig]
+            int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppEndpoint);
+        }
+
+        [Guid("D666063F-1587-4E43-81F1-B948E807363F")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IMMDevice
+        {
+            [PreserveSig]
+            int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
+        }
+
+        [Guid("5CDF2C82-841E-4546-9722-0CF74078229A")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IAudioEndpointVolume
+        {
+            // 0: RegisterControlChangeNotify
+            [PreserveSig] int RegisterControlChangeNotify(IntPtr pNotify);
+            // 1: UnregisterControlChangeNotify
+            [PreserveSig] int UnregisterControlChangeNotify(IntPtr pNotify);
+            // 2: GetChannelCount
+            [PreserveSig] int GetChannelCount(out uint pnChannelCount);
+            // 3: SetMasterVolumeLevel
+            [PreserveSig] int SetMasterVolumeLevel(float fLevelDB, [In] ref Guid pguidEventContext);
+            // 4: SetMasterVolumeLevelScalar
+            [PreserveSig] int SetMasterVolumeLevelScalar(float fLevel, [In] ref Guid pguidEventContext);
+            // 5: GetMasterVolumeLevel
+            [PreserveSig] int GetMasterVolumeLevel(out float pfLevelDB);
+            // 6: GetMasterVolumeLevelScalar
+            [PreserveSig] int GetMasterVolumeLevelScalar(out float pfLevel);
+            // 7: SetChannelVolumeLevel
+            [PreserveSig] int SetChannelVolumeLevel(uint nChannel, float fLevelDB, [In] ref Guid pguidEventContext);
+            // 8: SetChannelVolumeLevelScalar
+            [PreserveSig] int SetChannelVolumeLevelScalar(uint nChannel, float fLevel, [In] ref Guid pguidEventContext);
+            // 9: GetChannelVolumeLevel
+            [PreserveSig] int GetChannelVolumeLevel(uint nChannel, out float pfLevelDB);
+            // 10: GetChannelVolumeLevelScalar
+            [PreserveSig] int GetChannelVolumeLevelScalar(uint nChannel, out float pfLevel);
+            // 11: SetMute
+            [PreserveSig] int SetMute([MarshalAs(UnmanagedType.Bool)] bool bMute, [In] ref Guid pguidEventContext);
+            // 12: GetMute
+            [PreserveSig] int GetMute([MarshalAs(UnmanagedType.Bool)] out bool pbMute);
+        }
+
+        private const int eRender = 0;
+        private const int eMultimedia = 1;
+        private const int CLSCTX_ALL = 23;
+
+        private static bool WithEndpoint(Func<IAudioEndpointVolume, bool> action)
+        {
+            object enumeratorObj = null;
+            IMMDevice device = null;
+            object volObj = null;
+            try
+            {
+                enumeratorObj = new MMDeviceEnumeratorComObject();
+                IMMDeviceEnumerator enumerator = (IMMDeviceEnumerator)enumeratorObj;
+                if (enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia, out device) != 0 || device == null)
+                    return false;
+
+                Guid iid = typeof(IAudioEndpointVolume).GUID;
+                if (device.Activate(ref iid, CLSCTX_ALL, IntPtr.Zero, out volObj) != 0 || volObj == null)
+                    return false;
+
+                return action((IAudioEndpointVolume)volObj);
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (volObj != null && Marshal.IsComObject(volObj)) try { Marshal.ReleaseComObject(volObj); } catch { }
+                if (device != null && Marshal.IsComObject(device)) try { Marshal.ReleaseComObject(device); } catch { }
+                if (enumeratorObj != null && Marshal.IsComObject(enumeratorObj)) try { Marshal.ReleaseComObject(enumeratorObj); } catch { }
+            }
+        }
+
+        public static bool TryGet(out int percent, out bool muted)
+        {
+            int p = 100;
+            bool m = false;
+            bool ok = WithEndpoint(ep =>
+            {
+                if (ep.GetMasterVolumeLevelScalar(out float level) != 0) return false;
+                if (ep.GetMute(out bool isMuted) != 0) isMuted = false;
+                p = Math.Max(0, Math.Min(100, (int)Math.Round(level * 100.0f)));
+                m = isMuted;
+                return true;
+            });
+            percent = p;
+            muted = m;
+            return ok;
+        }
+
+        public static bool TrySet(int percent, bool muted)
+        {
+            float scalar = Math.Max(0, Math.Min(100, percent)) / 100.0f;
+            return WithEndpoint(ep =>
+            {
+                Guid ctx = Guid.Empty;
+                int hr1 = ep.SetMasterVolumeLevelScalar(scalar, ref ctx);
+                int hr2 = ep.SetMute(muted, ref ctx);
+                return hr1 == 0 && hr2 == 0;
+            });
+        }
     }
 
     public class DiscoveredDevice
@@ -762,7 +902,16 @@ namespace AirWaveReceiver
 
         private long _activeAudioClientId = 0;
         private TcpClient _activeAudioClient = null;
+        private NetworkStream _activeAudioStream = null;
         private readonly object _activeClientLock = new object();
+        private readonly object _activeWriteLock = new object();
+        private int _txSeq = 1;
+
+        private volatile bool _masterVolAvailable = false;
+        private int _lastSyncedVol = -1;
+        private bool _lastSyncedMuted = false;
+        private DateTime _suppressVolEchoUntil = DateTime.MinValue;
+        private System.Windows.Forms.Timer _volSyncTimer;
 
         private string _activeSenderName = "";
         private string _activeSenderIp = "";
@@ -985,8 +1134,11 @@ namespace AirWaveReceiver
             };
             _volBar.Scroll += delegate
             {
-                _volume = _volBar.Value / 100.0f;
-                _volVal.Text = _volBar.Value + "%";
+                int pct = _volBar.Value;
+                _volume = pct / 100.0f;
+                _volVal.Text = pct + "%";
+                int sysPct = Math.Min(100, pct);
+                ApplyLocalVolumeChange(sysPct, _muted, sendToPhone: true);
             };
             audioCard.Controls.Add(_volBar);
 
@@ -1008,9 +1160,8 @@ namespace AirWaveReceiver
             _muteBtn.Click += delegate
             {
                 _muted = !_muted;
-                _muteBtn.Text = _muted ? "Muted" : "Mute";
-                _muteBtn.BackColor = _muted ? Color.FromArgb(69, 10, 24) : ColCardAlt;
-                _muteBtn.ForeColor = _muted ? Color.FromArgb(253, 164, 175) : ColText;
+                UpdateMuteButtonUi();
+                ApplyLocalVolumeChange(Math.Min(100, _volBar.Value), _muted, sendToPhone: true);
             };
             audioCard.Controls.Add(_muteBtn);
 
@@ -1080,6 +1231,22 @@ namespace AirWaveReceiver
             _uiTimer = new System.Windows.Forms.Timer { Interval = 1000 };
             _uiTimer.Tick += OnUiTick;
             _uiTimer.Start();
+
+            // Initialize Windows master volume sync (200 ms poll for taskbar/laptop volume keys)
+            if (WindowsMasterVolume.TryGet(out int initVol, out bool initMuted))
+            {
+                _masterVolAvailable = true;
+                _lastSyncedVol = initVol;
+                _lastSyncedMuted = initMuted;
+                _muted = initMuted;
+                _volume = initVol / 100.0f;
+                _volBar.Value = Math.Max(_volBar.Minimum, Math.Min(_volBar.Maximum, initVol));
+                _volVal.Text = initVol + "%";
+                UpdateMuteButtonUi();
+            }
+            _volSyncTimer = new System.Windows.Forms.Timer { Interval = 200 };
+            _volSyncTimer.Tick += OnVolumeSyncTick;
+            _volSyncTimer.Start();
 
             this.FormClosing += OnClosing;
         }
@@ -1499,8 +1666,127 @@ namespace AirWaveReceiver
                 _activeAudioClientId++;
                 old = _activeAudioClient;
                 _activeAudioClient = null;
+                _activeAudioStream = null;
             }
             try { old?.Close(); } catch { }
+        }
+
+        private void UpdateMuteButtonUi()
+        {
+            _muteBtn.Text = _muted ? "Muted" : "Mute";
+            _muteBtn.BackColor = _muted ? Color.FromArgb(69, 10, 24) : ColCardAlt;
+            _muteBtn.ForeColor = _muted ? Color.FromArgb(253, 164, 175) : ColText;
+        }
+
+        private void ApplyLocalVolumeChange(int sysPercent, bool muted, bool sendToPhone)
+        {
+            int clamped = Math.Max(0, Math.Min(100, sysPercent));
+            _suppressVolEchoUntil = DateTime.UtcNow.AddMilliseconds(500);
+            _lastSyncedVol = clamped;
+            _lastSyncedMuted = muted;
+            if (WindowsMasterVolume.TrySet(clamped, muted))
+            {
+                _masterVolAvailable = true;
+            }
+            if (sendToPhone)
+            {
+                SendVolumeToActivePhone(clamped, muted);
+            }
+        }
+
+        private void OnVolumeSyncTick(object sender, EventArgs e)
+        {
+            if (!_running || this.IsDisposed) return;
+            if (DateTime.UtcNow < _suppressVolEchoUntil) return;
+            if (!WindowsMasterVolume.TryGet(out int winVol, out bool winMuted)) return;
+
+            _masterVolAvailable = true;
+            if (winVol != _lastSyncedVol || winMuted != _lastSyncedMuted)
+            {
+                _lastSyncedVol = winVol;
+                _lastSyncedMuted = winMuted;
+                _muted = winMuted;
+                _volume = winVol / 100.0f;
+                int barVal = Math.Max(_volBar.Minimum, Math.Min(_volBar.Maximum, winVol));
+                _volBar.Value = barVal;
+                _volVal.Text = winVol + "%";
+                UpdateMuteButtonUi();
+                SendVolumeToActivePhone(winVol, winMuted);
+            }
+        }
+
+        private void SendVolumeToActivePhone(int percent, bool muted)
+        {
+            NetworkStream stream;
+            lock (_activeClientLock)
+            {
+                stream = _activeAudioStream;
+            }
+            if (stream == null) return;
+
+            int clamped = Math.Max(0, Math.Min(100, percent));
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    var obj = new Dictionary<string, object>
+                    {
+                        ["volume"] = clamped,
+                        ["muted"] = muted,
+                        ["source"] = "windows"
+                    };
+                    byte[] payload = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(obj));
+                    int seq = Interlocked.Increment(ref _txSeq);
+                    byte[] hdr = Protocol.BuildHeader(16, 2, Protocol.FlagVolume, 48000, seq, payload.Length);
+                    lock (_activeWriteLock)
+                    {
+                        stream.Write(hdr, 0, hdr.Length);
+                        stream.Write(payload, 0, payload.Length);
+                        stream.Flush();
+                    }
+                }
+                catch { }
+            });
+        }
+
+        private void ApplyRemotePhoneVolume(int percent, bool muted)
+        {
+            int clamped = Math.Max(0, Math.Min(100, percent));
+            _suppressVolEchoUntil = DateTime.UtcNow.AddMilliseconds(500);
+            _lastSyncedVol = clamped;
+            _lastSyncedMuted = muted;
+            _muted = muted;
+            _volume = clamped / 100.0f;
+            if (WindowsMasterVolume.TrySet(clamped, muted))
+            {
+                _masterVolAvailable = true;
+            }
+            UiInvoke(delegate
+            {
+                if (this.IsDisposed) return;
+                _volBar.Value = Math.Max(_volBar.Minimum, Math.Min(_volBar.Maximum, clamped));
+                _volVal.Text = clamped + "%";
+                UpdateMuteButtonUi();
+            });
+        }
+
+        private void WritePlayerPcm(byte[] data, int offset, int length)
+        {
+            // Avoid double-attenuation: when Windows master volume is active, keep software gain at 1.0
+            // (except manual boost > 100% on the slider).
+            float gain;
+            bool softMute;
+            if (_masterVolAvailable)
+            {
+                gain = _volume > 1.0f ? _volume : 1.0f;
+                softMute = false;
+            }
+            else
+            {
+                gain = _volume;
+                softMute = _muted;
+            }
+            _player.WritePcm(data, offset, length, gain, softMute);
         }
 
         private static bool ReadExact(Stream s, byte[] buf, int count)
@@ -1555,6 +1841,23 @@ namespace AirWaveReceiver
                         if (payloadLen > 0 && !ReadExact(ns, payload, payloadLen)) break;
 
                         if (flags == Protocol.FlagPing) continue;
+
+                        if (flags == Protocol.FlagVolume)
+                        {
+                            try
+                            {
+                                string vJson = Encoding.UTF8.GetString(payload, 0, payloadLen);
+                                using (JsonDocument doc = JsonDocument.Parse(vJson))
+                                {
+                                    JsonElement root = doc.RootElement;
+                                    int vol = root.TryGetProperty("volume", out JsonElement vEl) ? vEl.GetInt32() : _lastSyncedVol;
+                                    bool muted = root.TryGetProperty("muted", out JsonElement mEl) && mEl.ValueKind == JsonValueKind.True;
+                                    ApplyRemotePhoneVolume(vol, muted);
+                                }
+                            }
+                            catch { }
+                            continue;
+                        }
 
                         if (flags == Protocol.FlagMeta)
                         {
@@ -1619,8 +1922,11 @@ namespace AirWaveReceiver
                                 }
 
                                 byte[] reply = Encoding.UTF8.GetBytes("{\"accepted\":" + (accepted ? "true" : "false") + "}\n");
-                                ns.Write(reply, 0, reply.Length);
-                                ns.Flush();
+                                lock (_activeWriteLock)
+                                {
+                                    ns.Write(reply, 0, reply.Length);
+                                    ns.Flush();
+                                }
 
                                 if (!accepted) { Log("Wi-Fi stream declined for " + senderName); break; }
 
@@ -1631,6 +1937,7 @@ namespace AirWaveReceiver
                                     myAudioId = Interlocked.Increment(ref _activeAudioClientId);
                                     previous = _activeAudioClient;
                                     _activeAudioClient = client;
+                                    _activeAudioStream = ns;
                                 }
                                 isAudioSession = true;
                                 try { previous?.Close(); } catch { }
@@ -1699,13 +2006,13 @@ namespace AirWaveReceiver
                                 while (preBuffer.Count > 0)
                                 {
                                     byte[] chunk = preBuffer.Dequeue();
-                                    _player.WritePcm(chunk, 0, chunk.Length, _volume, _muted);
+                                    WritePlayerPcm(chunk, 0, chunk.Length);
                                 }
                             }
                         }
                         else
                         {
-                            _player.WritePcm(payload, 0, payloadLen, _volume, _muted);
+                            WritePlayerPcm(payload, 0, payloadLen);
                         }
                     }
                 }
@@ -1723,7 +2030,11 @@ namespace AirWaveReceiver
                 {
                     lock (_activeClientLock)
                     {
-                        if (_activeAudioClient == client) _activeAudioClient = null;
+                        if (_activeAudioClient == client)
+                        {
+                            _activeAudioClient = null;
+                            _activeAudioStream = null;
+                        }
                     }
                     _recorder.Stop();
                     _player.Close();
@@ -1868,6 +2179,7 @@ namespace AirWaveReceiver
         private void OnClosing(object sender, FormClosingEventArgs e)
         {
             _running = false;
+            try { _volSyncTimer?.Stop(); } catch { }
             DropActiveAudioClient();
             try { _btBeacon?.Stop(); } catch { }
             try { _tcpListener?.Stop(); } catch { }

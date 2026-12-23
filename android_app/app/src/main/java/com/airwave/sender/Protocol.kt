@@ -15,6 +15,7 @@ object Protocol {
     const val FLAG_AUDIO: Byte = 0
     const val FLAG_META: Byte = 1
     const val FLAG_PING: Byte = 2
+    const val FLAG_VOLUME: Byte = 3
     const val HEADER_SIZE = 20
 
     val BT_SERVICE_UUID: UUID = UUID.fromString("8d9d2b50-8f4d-4d6e-9d8a-7f1e6b3c2a10")

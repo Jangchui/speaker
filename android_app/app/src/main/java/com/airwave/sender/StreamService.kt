@@ -7,11 +7,15 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.database.ContentObserver
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.MediaCodec
@@ -26,20 +30,25 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.OpenableColumns
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.PI
 import kotlin.math.exp
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
@@ -159,6 +168,19 @@ class StreamService : Service() {
     private var audioRecord: AudioRecord? = null
     private var mediaProjection: MediaProjection? = null
     private var seq = 1
+
+    private val outLock = Any()
+    @Volatile
+    private var activeOut: OutputStream? = null
+    private val volExecutor = Executors.newSingleThreadExecutor()
+    private var volumeReceiver: BroadcastReceiver? = null
+    private var volumeObserver: ContentObserver? = null
+    @Volatile
+    private var lastSentVolPercent: Int = -1
+    @Volatile
+    private var lastSentMuted: Boolean = false
+    @Volatile
+    private var suppressVolumeEchoUntilMs: Long = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -354,28 +376,27 @@ class StreamService : Service() {
                 socket = sock
 
                 val out = sock.getOutputStream()
+                val inp = sock.getInputStream()
                 val phoneName = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
                 val hello = JSONObject().apply {
                     put("name", phoneName)
                     put("track", "Phone System Audio")
                     put("source", "Wi-Fi System Audio")
                 }.toString().toByteArray(Charsets.UTF_8)
-                out.write(Protocol.buildHeader(16, 2, Protocol.FLAG_META, sampleRate, 0, hello.size))
-                out.write(hello)
-                out.flush()
+                writePacket(out, 16, 2, Protocol.FLAG_META, sampleRate, hello, 0, hello.size)
 
-                val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
-                val reply = reader.readLine()
+                val reply = readLineFromStream(inp)
                 if (reply != null && reply.contains("\"accepted\":false")) {
                     broadcastState("ERROR", "$targetName declined the Wi-Fi connection")
                     return@Thread
                 }
 
+                startVolumeSync(out, inp)
                 recorder.startRecording()
                 updateNotification("Live Wi-Fi audio → $targetName")
                 broadcastState(
                     "STREAMING",
-                    String.format("LIVE WI-FI → %s  ·  16-bit / %.1f kHz  ·  All phone audio", targetName, sampleRate / 1000.0),
+                    String.format("LIVE WI-FI → %s  ·  16-bit / %.1f kHz  ·  Volume synced", targetName, sampleRate / 1000.0),
                     "Phone System Audio"
                 )
 
@@ -389,8 +410,7 @@ class StreamService : Service() {
                         val now = SystemClock.elapsedRealtime()
                         if (now - lastPingMs > 3000) {
                             lastPingMs = now
-                            out.write(Protocol.buildHeader(16, 2, Protocol.FLAG_PING, sampleRate, seq++, 0))
-                            out.flush()
+                            writePacket(out, 16, 2, Protocol.FLAG_PING, sampleRate, null, 0, 0)
                         }
                         continue
                     }
@@ -399,9 +419,7 @@ class StreamService : Service() {
                     if (n > 0) {
                         val aligned = (n / 4) * 4
                         if (aligned > 0) {
-                            out.write(Protocol.buildHeader(16, 2, Protocol.FLAG_AUDIO, sampleRate, seq++, aligned))
-                            out.write(buf, 0, aligned)
-                            out.flush()
+                            writePacket(out, 16, 2, Protocol.FLAG_AUDIO, sampleRate, buf, 0, aligned)
                             lastPingMs = SystemClock.elapsedRealtime()
                         }
                     } else {
@@ -409,8 +427,7 @@ class StreamService : Service() {
                         val now = SystemClock.elapsedRealtime()
                         if (now - lastPingMs > 3000) {
                             lastPingMs = now
-                            out.write(Protocol.buildHeader(16, 2, Protocol.FLAG_PING, sampleRate, seq++, 0))
-                            out.flush()
+                            writePacket(out, 16, 2, Protocol.FLAG_PING, sampleRate, null, 0, 0)
                         }
                     }
                 }
@@ -450,6 +467,7 @@ class StreamService : Service() {
                 socket = sock
 
                 val out = sock.getOutputStream()
+                val inp = sock.getInputStream()
                 val phoneName = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
                 val firstTitle = resolveDisplayName(uris[startIndex])
 
@@ -458,16 +476,15 @@ class StreamService : Service() {
                     put("track", firstTitle)
                     put("source", "Direct Lossless Wi-Fi File")
                 }.toString().toByteArray(Charsets.UTF_8)
-                out.write(Protocol.buildHeader(16, 2, Protocol.FLAG_META, 48000, 0, hello.size))
-                out.write(hello)
-                out.flush()
+                writePacket(out, 16, 2, Protocol.FLAG_META, 48000, hello, 0, hello.size)
 
-                val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
-                val reply = reader.readLine()
+                val reply = readLineFromStream(inp)
                 if (reply != null && reply.contains("\"accepted\":false")) {
                     broadcastState("ERROR", "$targetName declined the connection")
                     return@Thread
                 }
+
+                startVolumeSync(out, inp)
 
                 var index = startIndex
                 while (running.get() && index in uris.indices) {
@@ -480,9 +497,7 @@ class StreamService : Service() {
                         put("name", phoneName)
                         put("track", title)
                     }.toString().toByteArray(Charsets.UTF_8)
-                    out.write(Protocol.buildHeader(16, 2, Protocol.FLAG_META, 48000, seq++, meta.size))
-                    out.write(meta)
-                    out.flush()
+                    writePacket(out, 16, 2, Protocol.FLAG_META, 48000, meta, 0, meta.size)
 
                     updateNotification("Playing on $targetName: $title")
                     broadcastState("STREAMING", "LIVE → $targetName  ·  $title  (${index + 1}/${uris.size})", title)
@@ -585,9 +600,7 @@ class StreamService : Service() {
                 if (n <= 0) break
                 val aligned = (n / bytesPerFrame) * bytesPerFrame
                 if (aligned > 0) {
-                    out.write(Protocol.buildHeader(bitsPerSample, channels, Protocol.FLAG_AUDIO, sampleRate, seq++, aligned))
-                    out.write(buf, 0, aligned)
-                    out.flush()
+                    writePacket(out, bitsPerSample, channels, Protocol.FLAG_AUDIO, sampleRate, buf, 0, aligned)
                     pacer.advance(aligned)
                 }
                 left -= n
@@ -719,9 +732,7 @@ class StreamService : Service() {
                                 val len = minOf(maxChunk, payload.size - off)
                                 val aligned = (len / bytesPerFrame) * bytesPerFrame
                                 if (aligned > 0) {
-                                    out.write(Protocol.buildHeader(outBits, channels, Protocol.FLAG_AUDIO, sampleRate, seq++, aligned))
-                                    out.write(payload, off, aligned)
-                                    out.flush()
+                                    writePacket(out, outBits, channels, Protocol.FLAG_AUDIO, sampleRate, payload, off, aligned)
                                     pacer.advance(aligned)
                                 }
                                 off += len
@@ -751,8 +762,7 @@ class StreamService : Service() {
             if (now - lastPing > 3000) {
                 lastPing = now
                 try {
-                    out.write(Protocol.buildHeader(16, 2, Protocol.FLAG_PING, 48000, seq++, 0))
-                    out.flush()
+                    writePacket(out, 16, 2, Protocol.FLAG_PING, 48000, null, 0, 0)
                 } catch (_: Exception) {
                     return false
                 }
@@ -810,8 +820,181 @@ class StreamService : Service() {
         }
     }
 
+    private fun writePacket(
+        out: OutputStream,
+        bits: Int,
+        channels: Int,
+        flags: Byte,
+        sampleRate: Int,
+        payload: ByteArray?,
+        offset: Int,
+        length: Int
+    ) {
+        synchronized(outLock) {
+            out.write(Protocol.buildHeader(bits, channels, flags, sampleRate, seq++, length))
+            if (payload != null && length > 0) {
+                out.write(payload, offset, length)
+            }
+            out.flush()
+        }
+    }
+
+    /**
+     * Reads a single UTF-8 line byte-by-byte so we never buffer ahead into the binary AWLP stream.
+     */
+    private fun readLineFromStream(inp: InputStream): String? {
+        val baos = ByteArrayOutputStream(128)
+        while (true) {
+            val b = inp.read()
+            if (b < 0) return if (baos.size() > 0) baos.toString("UTF-8") else null
+            if (b == '\n'.code) return baos.toString("UTF-8").trimEnd('\r')
+            if (baos.size() < 4096) baos.write(b)
+        }
+    }
+
+    private fun readExactBytes(inp: InputStream, dst: ByteArray, count: Int): Boolean {
+        var total = 0
+        while (total < count) {
+            val n = inp.read(dst, total, count - total)
+            if (n <= 0) return false
+            total += n
+        }
+        return true
+    }
+
+    private fun readPhoneMediaVolume(): Pair<Int, Boolean> {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC).coerceIn(0, max)
+        val pct = ((cur * 100f) / max).roundToInt().coerceIn(0, 100)
+        val muted = (cur == 0) || (Build.VERSION.SDK_INT >= 23 && am.isStreamMute(AudioManager.STREAM_MUSIC))
+        return pct to muted
+    }
+
+    private fun pushPhoneVolumeToWindows(force: Boolean = false) {
+        val out = activeOut ?: return
+        if (!running.get()) return
+        if (!force && SystemClock.elapsedRealtime() < suppressVolumeEchoUntilMs) return
+        val (pct, muted) = readPhoneMediaVolume()
+        if (!force && pct == lastSentVolPercent && muted == lastSentMuted) return
+        lastSentVolPercent = pct
+        lastSentMuted = muted
+        volExecutor.execute {
+            if (!running.get() || activeOut !== out) return@execute
+            runCatching {
+                val payload = JSONObject().apply {
+                    put("volume", pct)
+                    put("muted", muted)
+                    put("source", "phone")
+                }.toString().toByteArray(Charsets.UTF_8)
+                writePacket(out, 16, 2, Protocol.FLAG_VOLUME, 48000, payload, 0, payload.size)
+            }
+        }
+    }
+
+    private fun applyRemoteWindowsVolume(percent: Int, muted: Boolean) {
+        val clamped = percent.coerceIn(0, 100)
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val step = if (muted) 0 else ((clamped * max) / 100f).roundToInt().coerceIn(0, max)
+        suppressVolumeEchoUntilMs = SystemClock.elapsedRealtime() + 500L
+        lastSentVolPercent = clamped
+        lastSentMuted = muted
+        runCatching {
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, step, 0)
+        }
+    }
+
+    private fun startVolumeSync(out: OutputStream, inp: InputStream) {
+        stopVolumeSync()
+        activeOut = out
+        lastSentVolPercent = -1
+
+        // 1. Hardware volume rocker listener (works everywhere: Spotify, YouTube, background, lock screen)
+        val recv = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (!running.get()) return
+                if (intent?.action == "android.media.VOLUME_CHANGED_ACTION") {
+                    val stream = intent.getIntExtra("android.media.EXTRA_VOLUME_STREAM_TYPE", -1)
+                    if (stream == AudioManager.STREAM_MUSIC) {
+                        pushPhoneVolumeToWindows(force = false)
+                    }
+                }
+            }
+        }
+        volumeReceiver = recv
+        val filter = IntentFilter("android.media.VOLUME_CHANGED_ACTION")
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(recv, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                registerReceiver(recv, filter)
+            }
+        }
+
+        // 2. Settings ContentObserver fallback for devices that throttle VOLUME_CHANGED_ACTION
+        val obs = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                if (running.get()) pushPhoneVolumeToWindows(force = false)
+            }
+        }
+        volumeObserver = obs
+        runCatching {
+            contentResolver.registerContentObserver(Settings.System.CONTENT_URI, true, obs)
+        }
+
+        // 3. Send phone's current volume immediately so Windows syncs right away
+        pushPhoneVolumeToWindows(force = true)
+
+        // 4. Listen for Windows -> Phone volume updates on the same TCP connection
+        val readerThread = Thread {
+            val hdr = ByteArray(Protocol.HEADER_SIZE)
+            try {
+                while (running.get() && activeOut === out) {
+                    if (!readExactBytes(inp, hdr, Protocol.HEADER_SIZE)) break
+                    val bb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN)
+                    val magic = bb.int
+                    if (magic != Protocol.MAGIC) break
+                    bb.get() // version
+                    bb.get() // bits
+                    bb.get() // channels
+                    val flags = bb.get()
+                    bb.int // sampleRate
+                    bb.int // seq
+                    val payloadLen = bb.int
+                    if (payloadLen < 0 || payloadLen > 65536) break
+                    val payload = ByteArray(payloadLen)
+                    if (payloadLen > 0 && !readExactBytes(inp, payload, payloadLen)) break
+
+                    if (flags == Protocol.FLAG_VOLUME && payloadLen > 0) {
+                        runCatching {
+                            val obj = JSONObject(String(payload, Charsets.UTF_8))
+                            val vol = obj.optInt("volume", lastSentVolPercent.coerceAtLeast(0))
+                            val muted = obj.optBoolean("muted", false)
+                            applyRemoteWindowsVolume(vol, muted)
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        readerThread.isDaemon = true
+        readerThread.start()
+    }
+
+    private fun stopVolumeSync() {
+        activeOut = null
+        val recv = volumeReceiver
+        volumeReceiver = null
+        if (recv != null) runCatching { unregisterReceiver(recv) }
+        val obs = volumeObserver
+        volumeObserver = null
+        if (obs != null) runCatching { contentResolver.unregisterContentObserver(obs) }
+    }
+
     private fun stopStream() {
         val wasRunning = running.getAndSet(false)
+        stopVolumeSync()
         paused.set(false)
         isStreaming = false
         isPaused = false
@@ -833,6 +1016,7 @@ class StreamService : Service() {
 
     override fun onDestroy() {
         stopStream()
+        volExecutor.shutdownNow()
         super.onDestroy()
     }
 
