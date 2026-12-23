@@ -9,8 +9,8 @@
     <RootNamespace>AirWaveReceiver</RootNamespace>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
-    <Version>2.0.0</Version>
-    <Product>AirWave Receiver</Product>
-    <Description>Bluetooth-assisted discovery with Wi-Fi-only lossless PCM wireless speaker for Windows</Description>
+    <Version>3.0.0</Version>
+    <Product>AirWave Bluetooth Speaker</Product>
+    <Description>Standalone Windows Bluetooth A2DP Speaker EXE (no Android APK required)</Description>
   </PropertyGroup>
 </Project>
