@@ -20,11 +20,9 @@
         android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
 
-    <!-- Direct Wi-Fi playback + AudioPlaybackCapture (NO Bluetooth audio, NO screen video saved!) -->
-    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Direct Wi-Fi playback foreground service (NO RECORD_AUDIO, NO MediaProjection!) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
@@ -58,6 +56,6 @@
         <service
             android:name=".StreamService"
             android:exported="false"
-            android:foregroundServiceType="mediaPlayback|mediaProjection" />
+            android:foregroundServiceType="mediaPlayback" />
     </application>
 </manifest>

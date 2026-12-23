@@ -1,7 +1,5 @@
 package com.airwave.sender
 
-import android.annotation.SuppressLint
-import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -11,18 +9,12 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.pm.ServiceInfo
 import android.database.ContentObserver
-import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
-import android.media.AudioPlaybackCaptureConfiguration
-import android.media.AudioRecord
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
-import android.media.projection.MediaProjection
-import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -65,7 +57,6 @@ class StreamService : Service() {
 
     companion object {
         const val ACTION_PLAY_QUEUE = "com.airwave.sender.PLAY_QUEUE"
-        const val ACTION_START_SYSTEM_AUDIO = "com.airwave.sender.START_SYSTEM_AUDIO"
         const val ACTION_TOGGLE_PAUSE = "com.airwave.sender.TOGGLE_PAUSE"
         const val ACTION_NEXT = "com.airwave.sender.NEXT"
         const val ACTION_PREV = "com.airwave.sender.PREV"
@@ -77,8 +68,6 @@ class StreamService : Service() {
         const val EXTRA_NAME = "name"
         const val EXTRA_URIS = "uris"
         const val EXTRA_START_INDEX = "start_index"
-        const val EXTRA_RESULT_CODE = "result_code"
-        const val EXTRA_RESULT_DATA = "result_data"
 
         const val EXTRA_STATUS = "status"
         const val EXTRA_DETAIL = "detail"
@@ -92,9 +81,6 @@ class StreamService : Service() {
 
         @Volatile
         var isPaused: Boolean = false
-
-        @Volatile
-        var activeMode: String = "IDLE" // IDLE, SYSTEM, FILE
 
         fun sendTestChime(ip: String, port: Int, onResult: (Boolean, String) -> Unit) {
             Thread {
@@ -165,8 +151,6 @@ class StreamService : Service() {
     private val skipDir = AtomicInteger(0) // -1 prev, +1 next
     private var socket: Socket? = null
     private var worker: Thread? = null
-    private var audioRecord: AudioRecord? = null
-    private var mediaProjection: MediaProjection? = null
     private var seq = 1
 
     private val outLock = Any()
@@ -215,29 +199,6 @@ class StreamService : Service() {
                 isPaused = false
                 return START_NOT_STICKY
             }
-            ACTION_START_SYSTEM_AUDIO -> {
-                val ip = intent.getStringExtra(EXTRA_IP) ?: return START_NOT_STICKY
-                val port = intent.getIntExtra(EXTRA_PORT, Protocol.TCP_AUDIO_PORT)
-                val name = intent.getStringExtra(EXTRA_NAME) ?: ip
-                val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
-                val resultData: Intent? = if (Build.VERSION.SDK_INT >= 33) {
-                    intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
-                } else {
-                    @Suppress("DEPRECATION")
-                    intent.getParcelableExtra(EXTRA_RESULT_DATA)
-                }
-
-                if (resultCode != Activity.RESULT_OK || resultData == null) {
-                    broadcastState("ERROR", "System audio capture canceled")
-                    stopSelf()
-                    return START_NOT_STICKY
-                }
-
-                // Android 14 requires starting foreground service with mediaProjection type
-                // BEFORE calling MediaProjectionManager.getMediaProjection(...)
-                startForegroundCompat("Streaming phone audio to $name…", isProjection = true)
-                startSystemAudioStream(ip, port, name, resultCode, resultData)
-            }
             ACTION_PLAY_QUEUE -> {
                 val ip = intent.getStringExtra(EXTRA_IP) ?: return START_NOT_STICKY
                 val port = intent.getIntExtra(EXTRA_PORT, Protocol.TCP_AUDIO_PORT)
@@ -252,198 +213,11 @@ class StreamService : Service() {
                     return START_NOT_STICKY
                 }
 
-                startForegroundCompat("Connecting to $name…", isProjection = false)
+                startForeground(NOTIF_ID, buildNotification("Connecting to $name…"))
                 startQueueStream(ip, port, name, uris, startIdx.coerceIn(0, uris.lastIndex))
             }
         }
         return START_NOT_STICKY
-    }
-
-    private fun startForegroundCompat(text: String, isProjection: Boolean) {
-        val notif = buildNotification(text)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val type = if (isProjection) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            } else {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-            }
-            startForeground(NOTIF_ID, notif, type)
-        } else {
-            startForeground(NOTIF_ID, notif)
-        }
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun startSystemAudioStream(
-        ip: String,
-        port: Int,
-        targetName: String,
-        resultCode: Int,
-        resultData: Intent
-    ) {
-        stopStream()
-        running.set(true)
-        paused.set(false)
-        isStreaming = true
-        isPaused = false
-        activeMode = "SYSTEM"
-        seq = 1
-
-        val projection: MediaProjection? = try {
-            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            mpm.getMediaProjection(resultCode, resultData)
-        } catch (e: Exception) {
-            broadcastState("ERROR", "Audio capture start failed: ${e.message ?: "unknown error"}")
-            stopStream()
-            stopSelf()
-            return
-        }
-
-        if (projection == null) {
-            broadcastState("ERROR", "System audio permission unavailable")
-            stopStream()
-            stopSelf()
-            return
-        }
-
-        mediaProjection = projection
-        projection.registerCallback(object : MediaProjection.Callback() {
-            override fun onStop() {
-                if (running.get() && activeMode == "SYSTEM") {
-                    stopStream()
-                    stopSelf()
-                }
-            }
-        }, Handler(Looper.getMainLooper()))
-
-        worker = Thread {
-            var recorder: AudioRecord? = null
-            try {
-                broadcastState("CONNECTING", "Starting Wi-Fi audio stream to $targetName ($ip)…")
-
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-                    broadcastState("ERROR", "System audio capture requires Android 10 or newer")
-                    return@Thread
-                }
-
-                val config = AudioPlaybackCaptureConfiguration.Builder(projection)
-                    .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
-                    .addMatchingUsage(AudioAttributes.USAGE_GAME)
-                    .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-                    .build()
-
-                var sampleRate = 48000
-                var initialized: AudioRecord? = null
-                for (sr in intArrayOf(48000, 44100)) {
-                    val format = AudioFormat.Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setSampleRate(sr)
-                        .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
-                        .build()
-                    val minBuf = AudioRecord.getMinBufferSize(
-                        sr,
-                        AudioFormat.CHANNEL_IN_STEREO,
-                        AudioFormat.ENCODING_PCM_16BIT
-                    )
-                    if (minBuf <= 0) continue
-                    val chunkBytes = ((sr * 20) / 1000) * 4
-                    val rec = AudioRecord.Builder()
-                        .setAudioFormat(format)
-                        .setBufferSizeInBytes(maxOf(minBuf * 2, chunkBytes * 4))
-                        .setAudioPlaybackCaptureConfig(config)
-                        .build()
-                    if (rec.state == AudioRecord.STATE_INITIALIZED) {
-                        sampleRate = sr
-                        initialized = rec
-                        break
-                    } else {
-                        rec.release()
-                    }
-                }
-
-                if (initialized == null) {
-                    broadcastState("ERROR", "Could not initialize Android audio capture")
-                    return@Thread
-                }
-                recorder = initialized
-                audioRecord = initialized
-
-                val sock = Socket()
-                Protocol.bindToWifi(sock)
-                sock.tcpNoDelay = true
-                sock.sendBufferSize = 256 * 1024
-                sock.connect(InetSocketAddress(ip, port), 5000)
-                socket = sock
-
-                val out = sock.getOutputStream()
-                val inp = sock.getInputStream()
-                val phoneName = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
-                val hello = JSONObject().apply {
-                    put("name", phoneName)
-                    put("track", "Phone System Audio")
-                    put("source", "Wi-Fi System Audio")
-                }.toString().toByteArray(Charsets.UTF_8)
-                writePacket(out, 16, 2, Protocol.FLAG_META, sampleRate, hello, 0, hello.size)
-
-                val reply = readLineFromStream(inp)
-                if (reply != null && reply.contains("\"accepted\":false")) {
-                    broadcastState("ERROR", "$targetName declined the Wi-Fi connection")
-                    return@Thread
-                }
-
-                startVolumeSync(out, inp)
-                recorder.startRecording()
-                updateNotification("Live Wi-Fi audio → $targetName")
-                broadcastState(
-                    "STREAMING",
-                    String.format("LIVE WI-FI → %s  ·  16-bit / %.1f kHz  ·  Volume synced", targetName, sampleRate / 1000.0),
-                    "Phone System Audio"
-                )
-
-                val chunkBytes = ((sampleRate * 20) / 1000) * 4 // ~20ms stereo 16-bit PCM
-                val buf = ByteArray(chunkBytes)
-                var lastPingMs = SystemClock.elapsedRealtime()
-
-                while (running.get()) {
-                    if (paused.get()) {
-                        Thread.sleep(60)
-                        val now = SystemClock.elapsedRealtime()
-                        if (now - lastPingMs > 3000) {
-                            lastPingMs = now
-                            writePacket(out, 16, 2, Protocol.FLAG_PING, sampleRate, null, 0, 0)
-                        }
-                        continue
-                    }
-
-                    val n = recorder.read(buf, 0, buf.size)
-                    if (n > 0) {
-                        val aligned = (n / 4) * 4
-                        if (aligned > 0) {
-                            writePacket(out, 16, 2, Protocol.FLAG_AUDIO, sampleRate, buf, 0, aligned)
-                            lastPingMs = SystemClock.elapsedRealtime()
-                        }
-                    } else {
-                        Thread.sleep(10)
-                        val now = SystemClock.elapsedRealtime()
-                        if (now - lastPingMs > 3000) {
-                            lastPingMs = now
-                            writePacket(out, 16, 2, Protocol.FLAG_PING, sampleRate, null, 0, 0)
-                        }
-                    }
-                }
-            } catch (e: Exception) {
-                if (running.get()) {
-                    broadcastState("ERROR", e.message ?: "Wi-Fi audio stream stopped")
-                }
-            } finally {
-                try { recorder?.stop() } catch (_: Exception) {}
-                try { recorder?.release() } catch (_: Exception) {}
-                audioRecord = null
-                stopStream()
-                stopSelf()
-            }
-        }
-        worker?.start()
     }
 
     private fun startQueueStream(ip: String, port: Int, targetName: String, uris: List<Uri>, startIndex: Int) {
@@ -453,7 +227,6 @@ class StreamService : Service() {
         skipDir.set(0)
         isStreaming = true
         isPaused = false
-        activeMode = "FILE"
         seq = 1
 
         worker = Thread {
@@ -998,14 +771,6 @@ class StreamService : Service() {
         paused.set(false)
         isStreaming = false
         isPaused = false
-        activeMode = "IDLE"
-        val recToStop = audioRecord
-        audioRecord = null
-        try { recToStop?.stop() } catch (_: Exception) {}
-        try { recToStop?.release() } catch (_: Exception) {}
-        val projToStop = mediaProjection
-        mediaProjection = null
-        try { projToStop?.stop() } catch (_: Exception) {}
         val sockToClose = socket
         socket = null
         try { sockToClose?.close() } catch (_: Exception) {}
