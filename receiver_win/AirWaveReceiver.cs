@@ -185,8 +185,8 @@ namespace AirWaveReceiver
         private void BuildUi()
         {
             this.Text = "AirWave — Windows Bluetooth Speaker";
-            this.Size = new Size(700, 620);
-            this.MinimumSize = new Size(640, 560);
+            this.Size = new Size(700, 640);
+            this.MinimumSize = new Size(640, 580);
             this.StartPosition = FormStartPosition.CenterScreen;
             this.BackColor = ColBg;
             this.ForeColor = ColText;
@@ -359,7 +359,7 @@ namespace AirWaveReceiver
             y += 176;
 
             // Windows Master Volume Card
-            Panel volCard = CreateCard(pad, y, w, 78, "Windows Speaker Volume (Phone volume buttons also adjust audio automatically)");
+            Panel volCard = CreateCard(pad, y, w, 98, "Windows Speaker Volume (Keep at 80–100% — adjust loudness from your phone)");
             volCard.Controls.Add(new Label { Text = "Volume", ForeColor = ColDim, AutoSize = true, Location = new Point(14, 46) });
 
             _volBar = new TrackBar
@@ -404,8 +404,31 @@ namespace AirWaveReceiver
                 WindowsMasterVolume.TrySet(_volBar.Value, _lastMuted);
             };
             volCard.Controls.Add(_muteBtn);
+
+            bool absVolDisabled = IsWindowsAbsoluteVolumeDisabled();
+            Label absHint = new Label
+            {
+                Text = absVolDisabled
+                    ? "Bluetooth Absolute Volume is DISABLED in Windows Registry."
+                    : "Note: Windows A2DP Sink does not expose AVRCP slider sync to apps (driver-controlled).",
+                ForeColor = absVolDisabled ? ColAmber : ColFaint,
+                Font = new Font("Segoe UI", 7.6f),
+                AutoSize = true,
+                Location = new Point(14, 74)
+            };
+            volCard.Controls.Add(absHint);
+
+            if (absVolDisabled)
+            {
+                Button fixAbsBtn = MakeButton("Enable Abs Vol", Color.FromArgb(69, 26, 3), ColAmber, 114, 22);
+                fixAbsBtn.Location = new Point(w - 128, 71);
+                fixAbsBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+                fixAbsBtn.Click += delegate { EnableWindowsAbsoluteVolume(); };
+                volCard.Controls.Add(fixAbsBtn);
+            }
+
             this.Controls.Add(volCard);
-            y += 88;
+            y += 108;
 
             // Activity Log Card
             Panel logCard = CreateCard(pad, y, w, 120, "Activity Log");
@@ -558,9 +581,47 @@ namespace AirWaveReceiver
             Log("AirWave Bluetooth Speaker started on " + _pcName + " (standalone EXE — no phone app needed).");
             Log("Codec: Windows Bluetooth stack auto-negotiates best available (aptX Classic / AAC / SBC).");
             Log("Note: aptX Lossless is not natively supported by Windows' built-in Bluetooth A2DP Sink stack.");
+            if (IsWindowsAbsoluteVolumeDisabled())
+            {
+                Log("WARNING: DisableAbsoluteVolume=1 in Windows Registry — click 'Enable Abs Vol' and restart Windows.");
+            }
             _btSpeaker = new BluetoothSpeakerManager(Log, () => UiInvoke(RefreshUi));
             _btSpeaker.Start();
             OnVolumeTick(null, EventArgs.Empty);
+        }
+
+        private bool IsWindowsAbsoluteVolumeDisabled()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(
+                    @"SYSTEM\CurrentControlSet\Control\Bluetooth\Audio\AVRCP\CT", false))
+                {
+                    if (key == null) return false;
+                    object val = key.GetValue("DisableAbsoluteVolume");
+                    if (val is int i) return i != 0;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private void EnableWindowsAbsoluteVolume()
+        {
+            try
+            {
+                string cmd = "reg add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Bluetooth\\Audio\\AVRCP\\CT\" " +
+                             "/v DisableAbsoluteVolume /t REG_DWORD /d 0 /f";
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "cmd.exe",
+                    Arguments = "/c " + cmd,
+                    Verb = "runas",
+                    UseShellExecute = true
+                });
+                Log("Requested DisableAbsoluteVolume=0. Restart Windows (or Bluetooth Support Service) and reconnect phone.");
+            }
+            catch (Exception ex) { Log("Absolute Volume update canceled: " + ex.Message); }
         }
 
         private void UpdateMuteUi()
