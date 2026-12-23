@@ -239,7 +239,7 @@ namespace AirWaveReceiver
                 {
                     if (_devices.TryGetValue(id, out BluetoothSinkDevice dev))
                     {
-                        if (res.Status == AudioPlaybackConnectionOpenStatus.Success)
+                        if (res.Status == AudioPlaybackConnectionOpenResultStatus.Success)
                         {
                             dev.IsConnected = true;
                             dev.StateText = "Connected (Playing)";
