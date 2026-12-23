@@ -1,12 +1,14 @@
 package com.airwave.sender
 
 import android.Manifest
+import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -46,11 +48,35 @@ class MainActivity : AppCompatActivity() {
     private val queueUris = ArrayList<Uri>()
     private var currentTrackName: String = ""
     private var autoPlayPending: Boolean = false
+    private var autoCaptureTriggered: Boolean = false
+    private var captureDismissedByUser: Boolean = false
 
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
         discovery.scanBluetoothNow()
+        maybeAutoStartSystemAudio()
+    }
+
+    private val projectionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        val target = selectedDevice
+        if (res.resultCode == Activity.RESULT_OK && res.data != null && target != null) {
+            captureDismissedByUser = false
+            val svc = Intent(this, StreamService::class.java).apply {
+                action = StreamService.ACTION_START_SYSTEM_AUDIO
+                putExtra(StreamService.EXTRA_IP, target.ip)
+                putExtra(StreamService.EXTRA_PORT, target.tcpPort)
+                putExtra(StreamService.EXTRA_NAME, target.name)
+                putExtra(StreamService.EXTRA_RESULT_CODE, res.resultCode)
+                putExtra(StreamService.EXTRA_RESULT_DATA, res.data)
+            }
+            ContextCompat.startForegroundService(this, svc)
+        } else {
+            captureDismissedByUser = true
+            detailText.text = "Tap Play to start streaming phone audio over Wi-Fi"
+        }
     }
 
     private val filePickerLauncher = registerForActivityResult(
@@ -125,6 +151,9 @@ class MainActivity : AppCompatActivity() {
                     if (best.wifiVerified && autoPlayPending && queueUris.isNotEmpty() && !StreamService.isStreaming) {
                         autoPlayPending = false
                         playQueueFrom(0)
+                    } else if (best.wifiVerified && !StreamService.isStreaming && queueUris.isEmpty()) {
+                        // Automatically trigger system audio capture prompt once connected over Wi-Fi
+                        maybeAutoStartSystemAudio()
                     }
                 }
                 renderDevices(list)
@@ -158,6 +187,7 @@ class MainActivity : AppCompatActivity() {
         nextBtn.setOnClickListener { sendServiceAction(StreamService.ACTION_NEXT) }
         stopBtn.setOnClickListener {
             autoPlayPending = false
+            captureDismissedByUser = true
             sendServiceAction(StreamService.ACTION_STOP)
             updateUiStatus("IDLE", "Stream stopped")
         }
@@ -166,6 +196,10 @@ class MainActivity : AppCompatActivity() {
                 sendServiceAction(StreamService.ACTION_TOGGLE_PAUSE)
             } else if (queueUris.isNotEmpty()) {
                 playQueueFrom(0)
+            } else if (selectedDevice?.wifiVerified == true) {
+                captureDismissedByUser = false
+                autoCaptureTriggered = false
+                maybeAutoStartSystemAudio(force = true)
             } else {
                 filePickerLauncher.launch(arrayOf("audio/*"))
             }
@@ -274,6 +308,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun requestNeededPermissions() {
         val wanted = mutableListOf<String>()
+        wanted.add(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= 31) {
             wanted.add(Manifest.permission.BLUETOOTH_CONNECT)
             wanted.add(Manifest.permission.BLUETOOTH_SCAN)
@@ -287,6 +322,26 @@ class MainActivity : AppCompatActivity() {
         if (missing.isNotEmpty()) {
             permLauncher.launch(missing.toTypedArray())
         }
+    }
+
+    private fun maybeAutoStartSystemAudio(force: Boolean = false) {
+        val target = selectedDevice ?: return
+        if (!target.wifiVerified) return
+        if (StreamService.isStreaming) return
+        if (!force && (autoCaptureTriggered || captureDismissedByUser)) return
+
+        val hasRecordPerm = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasRecordPerm) {
+            if (force) permLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+            return
+        }
+
+        autoCaptureTriggered = true
+        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        projectionLauncher.launch(mpm.createScreenCaptureIntent())
     }
 
     private fun selectDevice(dev: ReceiverDevice) {
