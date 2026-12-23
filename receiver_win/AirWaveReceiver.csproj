@@ -9,8 +9,14 @@
     <RootNamespace>AirWaveReceiver</RootNamespace>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
-    <Version>3.0.0</Version>
+    <Version>3.1.0</Version>
     <Product>AirWave Bluetooth Speaker</Product>
-    <Description>Standalone Windows Bluetooth A2DP Speaker EXE (no Android APK required)</Description>
+    <Description>Standalone Windows Bluetooth A2DP Speaker EXE with strict single-device control</Description>
+    <!-- Size optimizations (safe for WinForms + WinRT) -->
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
 </Project>
