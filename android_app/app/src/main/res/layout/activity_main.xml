@@ -285,7 +285,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="14dp"
-            android:text="Bluetooth is used ONLY to discover your Windows PC and hand off Wi-Fi connection details. Audio streams exclusively over Wi-Fi with zero phone speaker sound, zero recording/microphone prompts, and hardware volume rocker sync."
+            android:text="Bluetooth is used ONLY to discover your Windows PC and hand off Wi-Fi connection details. All phone audio streams over Wi-Fi ONLY (never Bluetooth). Approve Android's single system prompt when Wi-Fi connects to stream Spotify, YouTube, and other apps (some DRM apps block capture by OS rule)."
             android:textColor="#64748B"
             android:textSize="11sp" />
     </LinearLayout>
