@@ -1,4 +1,4 @@
-name: Build Portable Windows Bluetooth Speaker EXE
+name: Build Windows Bluetooth Speaker EXE & Volume Sync APK
 
 on:
   push:
@@ -21,7 +21,7 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
-      - name: Publish portable AirWaveReceiver.exe (Bluetooth A2DP Speaker)
+      - name: Publish portable AirWaveReceiver.exe (BT A2DP Speaker + Volume Sync)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path build_out | Out-Null
@@ -45,8 +45,39 @@ jobs:
           path: build_out/AirWaveReceiver.exe
           if-no-files-found: error
 
+  build-android-volume-sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build AirWaveVolumeSync.apk
+        working-directory: android_volume_sync
+        run: |
+          gradle assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk ../AirWaveVolumeSync.apk
+          ls -lh ../AirWaveVolumeSync.apk
+
+      - name: Upload Android Volume Sync artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirWaveVolumeSync-Android
+          path: AirWaveVolumeSync.apk
+          if-no-files-found: error
+
   publish-release:
-    needs: [ build-windows-receiver ]
+    needs: [ build-windows-receiver, build-android-volume-sync ]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
@@ -54,6 +85,12 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: AirWaveReceiver-Windows
+          path: release_assets
+
+      - name: Download Android Volume Sync APK
+        uses: actions/download-artifact@v4
+        with:
+          name: AirWaveVolumeSync-Android
           path: release_assets
 
       - name: List assets
@@ -68,12 +105,12 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
           fi
-          NOTES="AirWave 3.0 — Standalone Windows Bluetooth Speaker EXE (no Android APK needed).\n\n1. Run AirWaveReceiver.exe on Windows 10 (2004+) or Windows 11.\n2. Click 'Bluetooth Settings' and pair your phone once.\n3. Your PC appears as a Bluetooth speaker on your phone — ALL apps play through Windows with phone speaker silent and hardware volume buttons working automatically.\n4. Keeps running quietly in the system tray (optional 'Start with Windows').\n\nCodec note: Windows' native Bluetooth A2DP Sink stack automatically negotiates the highest supported codec (aptX Classic / AAC / SBC depending on adapter & driver). aptX Lossless is not natively supported by Windows' built-in Bluetooth stack."
+          NOTES="AirWave 3.1 — Windows Bluetooth A2DP Speaker EXE + Tiny Bluetooth Volume Sync Helper APK.\n\n1. AirWaveReceiver.exe (Windows): Pair your phone once in Windows Bluetooth Settings — ALL phone apps play through Windows with phone speaker silent and zero recording prompts.\n2. AirWaveVolumeSync.apk (Android, optional): Carries NO audio, NO RECORD_AUDIO, NO MediaProjection, NO Internet. Automatically connects over Bluetooth RFCOMM to keep your phone's hardware volume buttons, the AirWave slider, and Windows Master Volume in sync."
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release_assets/AirWaveReceiver.exe --clobber
+            gh release upload "$TAG" release_assets/AirWaveReceiver.exe release_assets/AirWaveVolumeSync.apk --clobber
           else
-            gh release create "$TAG" release_assets/AirWaveReceiver.exe \
-              --title "AirWave 3.0 — Standalone Windows Bluetooth Speaker EXE" \
+            gh release create "$TAG" release_assets/AirWaveReceiver.exe release_assets/AirWaveVolumeSync.apk \
+              --title "AirWave 3.1 — Windows BT Speaker EXE + Volume Sync APK" \
               --notes "$(printf "$NOTES")" \
               --latest
           fi
