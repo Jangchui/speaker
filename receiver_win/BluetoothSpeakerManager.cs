@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Text.Json;
 using System.Threading.Tasks;
 using Windows.Devices.Enumeration;
 using Windows.Media.Audio;
@@ -11,26 +13,30 @@ namespace AirWaveReceiver
     {
         public string Id;
         public string Name;
+        public bool IsAllowed;
         public bool IsConnected;
         public string StateText;
     }
 
     /// <summary>
-    /// Native Windows 10/11 Bluetooth A2DP Sink manager via AudioPlaybackConnection.
-    /// Turns this Windows PC into a real Bluetooth speaker visible in your phone's Bluetooth menu.
-    /// ALL phone apps (Spotify, YouTube, Netflix, etc.) play here with ZERO phone speaker audio,
-    /// ZERO Android APK needed, and ZERO recording prompt.
+    /// Strict single-device Windows 10/11 Bluetooth A2DP Sink manager via AudioPlaybackConnection.
     ///
-    /// Note on codecs: Windows' Bluetooth stack automatically negotiates the highest codec
-    /// supported by both the PC's Bluetooth adapter/driver and the phone (typically aptX Classic,
-    /// AAC, or SBC). Applications using AudioPlaybackConnection cannot override or inject
-    /// aptX Lossless / aptX Adaptive / LDAC.
+    /// Policy:
+    ///   - Strictly ONE device is allowed and able to play at any time.
+    ///   - Newly discovered / unapproved paired devices start as BLOCKED until explicitly allowed
+    ///     by clicking "Allow &amp; Play" in the AirWave interface.
+    ///   - Unallowed devices never have AudioPlaybackConnection started; if one ever opens
+    ///     unexpectedly, it is immediately disconnected and disposed.
+    ///   - The selected allowed device is persisted in %APPDATA%\AirWaveBluetoothSpeaker\device_policy.json.
     /// </summary>
     public class BluetoothSpeakerManager : IDisposable
     {
+        private readonly string _policyPath;
         private readonly Action<string> _log;
         private readonly Action _onChanged;
+        private readonly Action _onPolicyChanged;
         private readonly object _lock = new object();
+
         private readonly Dictionary<string, BluetoothSinkDevice> _devices = new Dictionary<string, BluetoothSinkDevice>();
         private readonly Dictionary<string, AudioPlaybackConnection> _connections = new Dictionary<string, AudioPlaybackConnection>();
         private readonly HashSet<string> _openingIds = new HashSet<string>();
@@ -39,17 +45,79 @@ namespace AirWaveReceiver
         private bool _autoConnect = true;
         private bool _supported = true;
         private bool _disposed = false;
+
+        private string _allowedDeviceId = "";
+        private string _allowedDeviceName = "";
+        private string _activeDeviceId = "";
         private string _activeDeviceName = "";
 
         public bool IsSupported { get { return _supported; } }
         public bool AutoConnect { get { return _autoConnect; } set { _autoConnect = value; } }
+        public string AllowedDeviceId { get { lock (_lock) { return _allowedDeviceId; } } }
+        public string AllowedDeviceName { get { lock (_lock) { return _allowedDeviceName; } } }
+        public bool HasAllowedDevice { get { lock (_lock) { return !string.IsNullOrEmpty(_allowedDeviceId); } } }
+        public string ActiveDeviceId { get { lock (_lock) { return _activeDeviceId; } } }
         public string ActiveDeviceName { get { lock (_lock) { return _activeDeviceName; } } }
-        public bool HasActiveConnection { get { lock (_lock) { return !string.IsNullOrEmpty(_activeDeviceName); } } }
+        public bool HasActiveConnection { get { lock (_lock) { return !string.IsNullOrEmpty(_activeDeviceId); } } }
 
-        public BluetoothSpeakerManager(Action<string> log, Action onChanged)
+        public BluetoothSpeakerManager(Action<string> log, Action onChanged, Action onPolicyChanged = null)
         {
             _log = log;
             _onChanged = onChanged;
+            _onPolicyChanged = onPolicyChanged;
+
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            string dir = Path.Combine(appData, "AirWaveBluetoothSpeaker");
+            _policyPath = Path.Combine(dir, "device_policy.json");
+            LoadPolicy();
+        }
+
+        private void LoadPolicy()
+        {
+            try
+            {
+                if (!File.Exists(_policyPath)) return;
+                string json = File.ReadAllText(_policyPath);
+                using (JsonDocument doc = JsonDocument.Parse(json))
+                {
+                    JsonElement root = doc.RootElement;
+                    string id = root.TryGetProperty("allowed_id", out JsonElement idEl) ? (idEl.GetString() ?? "") : "";
+                    string name = root.TryGetProperty("allowed_name", out JsonElement nEl) ? (nEl.GetString() ?? "") : "";
+                    lock (_lock)
+                    {
+                        _allowedDeviceId = id;
+                        _allowedDeviceName = name;
+                    }
+                    if (!string.IsNullOrEmpty(id))
+                    {
+                        _log("Loaded strict allowlist: ONLY '" + (string.IsNullOrEmpty(name) ? id : name) + "' is allowed to play.");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _log("Could not read saved device policy: " + ex.Message);
+            }
+        }
+
+        private void SavePolicyLocked()
+        {
+            try
+            {
+                string dir = Path.GetDirectoryName(_policyPath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                var obj = new Dictionary<string, object>
+                {
+                    ["allowed_id"] = _allowedDeviceId ?? "",
+                    ["allowed_name"] = _allowedDeviceName ?? "",
+                    ["strict_single_device"] = true
+                };
+                File.WriteAllText(_policyPath, JsonSerializer.Serialize(obj));
+            }
+            catch (Exception ex)
+            {
+                _log("Could not save device policy: " + ex.Message);
+            }
         }
 
         public void Start()
@@ -66,8 +134,10 @@ namespace AirWaveReceiver
                     int count = SnapshotDevices().Count;
                     if (count == 0)
                         _log("Bluetooth speaker ready. Pair your phone once in Windows Bluetooth Settings.");
+                    else if (string.IsNullOrEmpty(AllowedDeviceId))
+                        _log("Strict mode: " + count + " paired device(s) found — ALL blocked until you click 'Allow & Play'.");
                     else
-                        _log("Bluetooth speaker ready (" + count + " paired phone(s) found).");
+                        _log("Strict mode: " + count + " paired device(s) found — ONLY '" + AllowedDeviceName + "' is allowed.");
                     NotifyChanged();
                 };
                 _watcher.Start();
@@ -84,7 +154,19 @@ namespace AirWaveReceiver
         {
             lock (_lock)
             {
-                return _devices.Values.OrderByDescending(d => d.IsConnected).ThenBy(d => d.Name).ToList();
+                return _devices.Values
+                    .Select(d => new BluetoothSinkDevice
+                    {
+                        Id = d.Id,
+                        Name = d.Name,
+                        IsAllowed = string.Equals(d.Id, _allowedDeviceId, StringComparison.Ordinal),
+                        IsConnected = d.IsConnected,
+                        StateText = d.StateText
+                    })
+                    .OrderByDescending(d => d.IsConnected)
+                    .ThenByDescending(d => d.IsAllowed)
+                    .ThenBy(d => d.Name)
+                    .ToList();
             }
         }
 
@@ -107,23 +189,131 @@ namespace AirWaveReceiver
             }
         }
 
-        public void TryAutoReconnectAll()
+        /// <summary>
+        /// Explicitly authorizes the given device as the ONLY device allowed to play.
+        /// Immediately disconnects and blocks every other device.
+        /// </summary>
+        public async Task AllowAndConnectAsync(string id)
         {
-            if (!_supported || !_autoConnect || _disposed) return;
-            List<string> candidates;
+            if (_disposed || string.IsNullOrEmpty(id)) return;
+
+            string allowedName = id;
+            List<string> toDrop = new List<string>();
             lock (_lock)
             {
-                if (!string.IsNullOrEmpty(_activeDeviceName)) return;
-                candidates = _devices.Values
-                    .Where(d => !d.IsConnected && !_openingIds.Contains(d.Id))
-                    .Select(d => d.Id)
-                    .ToList();
+                if (_devices.TryGetValue(id, out BluetoothSinkDevice target))
+                    allowedName = target.Name;
+
+                bool changed = !string.Equals(_allowedDeviceId, id, StringComparison.Ordinal);
+                _allowedDeviceId = id;
+                _allowedDeviceName = allowedName;
+                SavePolicyLocked();
+
+                foreach (var kv in _devices)
+                {
+                    bool isTarget = string.Equals(kv.Key, id, StringComparison.Ordinal);
+                    kv.Value.IsAllowed = isTarget;
+                    if (!isTarget)
+                    {
+                        kv.Value.IsConnected = false;
+                        kv.Value.StateText = "Blocked";
+                        toDrop.Add(kv.Key);
+                    }
+                    else if (!kv.Value.IsConnected)
+                    {
+                        kv.Value.StateText = "Allowed (Connecting…)";
+                    }
+                }
+                foreach (string otherId in toDrop)
+                {
+                    DisposeConnectionLocked(otherId);
+                }
+                UpdateActiveLocked();
+
+                if (changed)
+                {
+                    _log("ALLOWED ONLY '" + allowedName + "' — all other devices disconnected and blocked.");
+                }
             }
-            foreach (string id in candidates)
+
+            try { _onPolicyChanged?.Invoke(); } catch { }
+            NotifyChanged();
+            await ConnectAsync(id, quietIfOffline: false);
+        }
+
+        /// <summary>
+        /// Explicitly blocks a device and disconnects it immediately.
+        /// If it was the allowed device, clears the allowlist so NO device may play until re-allowed.
+        /// </summary>
+        public void BlockDevice(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return;
+            string name = id;
+            bool wasAllowed = false;
+            lock (_lock)
             {
-                string captured = id;
-                _ = Task.Run(async () => await ConnectAsync(captured, quietIfOffline: true));
+                if (_devices.TryGetValue(id, out BluetoothSinkDevice dev))
+                {
+                    name = dev.Name;
+                    dev.IsAllowed = false;
+                    dev.IsConnected = false;
+                    dev.StateText = "Blocked";
+                }
+                if (string.Equals(_allowedDeviceId, id, StringComparison.Ordinal))
+                {
+                    _allowedDeviceId = "";
+                    _allowedDeviceName = "";
+                    wasAllowed = true;
+                    SavePolicyLocked();
+                }
+                DisposeConnectionLocked(id);
+                UpdateActiveLocked();
             }
+
+            _log("BLOCKED '" + name + "'" + (wasAllowed ? " — no device is allowed to play until you select one." : "."));
+            try { _onPolicyChanged?.Invoke(); } catch { }
+            NotifyChanged();
+        }
+
+        /// <summary>
+        /// Blocks all devices immediately (strict lock-down).
+        /// </summary>
+        public void BlockAll()
+        {
+            List<string> ids;
+            lock (_lock)
+            {
+                _allowedDeviceId = "";
+                _allowedDeviceName = "";
+                SavePolicyLocked();
+                ids = _devices.Keys.ToList();
+                foreach (string id in ids)
+                {
+                    _devices[id].IsAllowed = false;
+                    _devices[id].IsConnected = false;
+                    _devices[id].StateText = "Blocked";
+                    DisposeConnectionLocked(id);
+                }
+                UpdateActiveLocked();
+            }
+            _log("BLOCKED ALL devices — select a device and click 'Allow & Play' to allow playback.");
+            try { _onPolicyChanged?.Invoke(); } catch { }
+            NotifyChanged();
+        }
+
+        public void TryAutoReconnectAllowed()
+        {
+            if (!_supported || !_autoConnect || _disposed) return;
+            string targetId;
+            lock (_lock)
+            {
+                if (string.IsNullOrEmpty(_allowedDeviceId)) return;
+                if (string.Equals(_activeDeviceId, _allowedDeviceId, StringComparison.Ordinal)) return;
+                if (!_devices.ContainsKey(_allowedDeviceId)) return;
+                if (_openingIds.Contains(_allowedDeviceId)) return;
+                targetId = _allowedDeviceId;
+            }
+            _ = Task.Run(async () => await ConnectAsync(targetId, quietIfOffline: true));
         }
 
         private void OnDeviceAdded(DeviceWatcher sender, DeviceInformation info)
@@ -141,14 +331,9 @@ namespace AirWaveReceiver
         {
             lock (_lock)
             {
-                if (_connections.TryGetValue(update.Id, out AudioPlaybackConnection conn))
-                {
-                    try { conn.Dispose(); } catch { }
-                    _connections.Remove(update.Id);
-                }
-                _openingIds.Remove(update.Id);
+                DisposeConnectionLocked(update.Id);
                 _devices.Remove(update.Id);
-                UpdateActiveNameLocked();
+                UpdateActiveLocked();
             }
             NotifyChanged();
         }
@@ -157,41 +342,59 @@ namespace AirWaveReceiver
         {
             if (string.IsNullOrEmpty(id)) return;
             bool shouldAutoOpen = false;
+            bool isAllowed;
+            string displayName = string.IsNullOrWhiteSpace(name) ? "Bluetooth Device" : name;
+
             lock (_lock)
             {
+                isAllowed = string.Equals(id, _allowedDeviceId, StringComparison.Ordinal);
+
                 if (!_devices.TryGetValue(id, out BluetoothSinkDevice dev))
                 {
                     dev = new BluetoothSinkDevice
                     {
                         Id = id,
-                        Name = string.IsNullOrWhiteSpace(name) ? "Bluetooth Phone" : name,
+                        Name = displayName,
+                        IsAllowed = isAllowed,
                         IsConnected = false,
-                        StateText = "Paired (Ready)"
+                        StateText = isAllowed ? "Allowed (Waiting…)" : "Blocked"
                     };
                     _devices[id] = dev;
                 }
-                else if (!string.IsNullOrWhiteSpace(name))
+                else
                 {
-                    dev.Name = name;
+                    if (!string.IsNullOrWhiteSpace(name)) dev.Name = name;
+                    dev.IsAllowed = isAllowed;
+                    if (!isAllowed && !dev.IsConnected) dev.StateText = "Blocked";
                 }
 
-                if (!_connections.ContainsKey(id))
+                // STRICT: Never start AudioPlaybackConnection for unallowed devices!
+                if (!isAllowed)
                 {
-                    try
+                    DisposeConnectionLocked(id);
+                    UpdateActiveLocked();
+                }
+                else
+                {
+                    if (!string.IsNullOrWhiteSpace(name)) _allowedDeviceName = name;
+                    if (!_connections.ContainsKey(id))
                     {
-                        AudioPlaybackConnection conn = AudioPlaybackConnection.TryCreateFromId(id);
-                        if (conn != null)
+                        try
                         {
-                            conn.StateChanged += OnConnectionStateChanged;
-                            conn.Start();
-                            _connections[id] = conn;
-                            shouldAutoOpen = _autoConnect;
+                            AudioPlaybackConnection conn = AudioPlaybackConnection.TryCreateFromId(id);
+                            if (conn != null)
+                            {
+                                conn.StateChanged += OnConnectionStateChanged;
+                                conn.Start();
+                                _connections[id] = conn;
+                                shouldAutoOpen = _autoConnect;
+                            }
                         }
-                    }
-                    catch (Exception ex)
-                    {
-                        dev.StateText = "Unavailable";
-                        _log("BT init note (" + dev.Name + "): " + ex.Message);
+                        catch (Exception ex)
+                        {
+                            dev.StateText = "Unavailable";
+                            _log("BT init note (" + dev.Name + "): " + ex.Message);
+                        }
                     }
                 }
             }
@@ -205,37 +408,100 @@ namespace AirWaveReceiver
 
         private void OnConnectionStateChanged(AudioPlaybackConnection sender, object args)
         {
+            string blockedName = null;
             lock (_lock)
             {
-                if (_devices.TryGetValue(sender.DeviceId, out BluetoothSinkDevice dev))
+                bool opened = sender.State == AudioPlaybackConnectionState.Opened;
+                bool isAllowed = string.Equals(sender.DeviceId, _allowedDeviceId, StringComparison.Ordinal);
+                bool anotherActive = !string.IsNullOrEmpty(_activeDeviceId) &&
+                                     !string.Equals(_activeDeviceId, sender.DeviceId, StringComparison.Ordinal);
+
+                if (opened && (!isAllowed || anotherActive))
                 {
-                    bool opened = sender.State == AudioPlaybackConnectionState.Opened;
-                    dev.IsConnected = opened;
-                    dev.StateText = opened ? "Connected (Playing)" : "Paired (Ready)";
-                    _log("Bluetooth Speaker [" + dev.Name + "]: " + dev.StateText);
+                    // HARD ENFORCEMENT: Immediately disconnect unauthorized or second device!
+                    blockedName = _devices.TryGetValue(sender.DeviceId, out BluetoothSinkDevice bDev)
+                        ? bDev.Name
+                        : sender.DeviceId;
+                    if (bDev != null)
+                    {
+                        bDev.IsConnected = false;
+                        bDev.StateText = "Blocked";
+                    }
+                    DisposeConnectionLocked(sender.DeviceId);
+                    UpdateActiveLocked();
                 }
-                UpdateActiveNameLocked();
+                else if (_devices.TryGetValue(sender.DeviceId, out BluetoothSinkDevice dev))
+                {
+                    dev.IsAllowed = isAllowed;
+                    dev.IsConnected = opened && isAllowed;
+                    dev.StateText = dev.IsConnected
+                        ? "Playing (Active)"
+                        : (isAllowed ? "Allowed (Waiting…)" : "Blocked");
+                    _log("Bluetooth Speaker [" + dev.Name + "]: " + dev.StateText);
+                    UpdateActiveLocked();
+                }
+            }
+
+            if (blockedName != null)
+            {
+                _log("BLOCKED unauthorized connection from '" + blockedName + "' (strict single-device lock).");
             }
             NotifyChanged();
         }
 
-        private void UpdateActiveNameLocked()
+        private void DisposeConnectionLocked(string id)
         {
-            BluetoothSinkDevice active = _devices.Values.FirstOrDefault(d => d.IsConnected);
+            _openingIds.Remove(id);
+            if (_connections.TryGetValue(id, out AudioPlaybackConnection conn))
+            {
+                try { conn.StateChanged -= OnConnectionStateChanged; } catch { }
+                try { conn.Dispose(); } catch { }
+                _connections.Remove(id);
+            }
+        }
+
+        private void UpdateActiveLocked()
+        {
+            BluetoothSinkDevice active = _devices.Values.FirstOrDefault(
+                d => d.IsConnected && string.Equals(d.Id, _allowedDeviceId, StringComparison.Ordinal));
+            _activeDeviceId = active != null ? active.Id : "";
             _activeDeviceName = active != null ? active.Name : "";
         }
 
         public async Task ConnectAsync(string id, bool quietIfOffline = false)
         {
             if (_disposed || string.IsNullOrEmpty(id)) return;
+
             AudioPlaybackConnection conn = null;
             string devName = id;
             lock (_lock)
             {
+                // STRICT: refuse to connect any device that is not the sole allowed device
+                if (!string.Equals(id, _allowedDeviceId, StringComparison.Ordinal))
+                {
+                    if (!quietIfOffline) _log("Blocked connect attempt — click 'Allow & Play' to authorize this device first.");
+                    return;
+                }
+
                 if (_openingIds.Contains(id)) return;
                 _openingIds.Add(id);
 
                 if (_devices.TryGetValue(id, out BluetoothSinkDevice dev)) devName = dev.Name;
+
+                // Ensure NO other device holds an open connection
+                List<string> others = _connections.Keys
+                    .Where(k => !string.Equals(k, id, StringComparison.Ordinal))
+                    .ToList();
+                foreach (string otherId in others)
+                {
+                    DisposeConnectionLocked(otherId);
+                    if (_devices.TryGetValue(otherId, out BluetoothSinkDevice oDev))
+                    {
+                        oDev.IsConnected = false;
+                        oDev.StateText = "Blocked";
+                    }
+                }
+
                 if (!_connections.TryGetValue(id, out conn))
                 {
                     try
@@ -269,26 +535,35 @@ namespace AirWaveReceiver
                 AudioPlaybackConnectionOpenResult res = await conn.OpenAsync();
                 lock (_lock)
                 {
+                    // Re-check policy after await in case user switched/blocked while connecting
+                    if (!string.Equals(id, _allowedDeviceId, StringComparison.Ordinal))
+                    {
+                        DisposeConnectionLocked(id);
+                        UpdateActiveLocked();
+                        NotifyChanged();
+                        return;
+                    }
+
                     if (_devices.TryGetValue(id, out BluetoothSinkDevice dev))
                     {
                         if (res.Status == AudioPlaybackConnectionOpenResultStatus.Success)
                         {
                             dev.IsConnected = true;
-                            dev.StateText = "Connected (Playing)";
-                            _log("CONNECTED to " + dev.Name + " — phone audio now routes to this PC speaker!");
+                            dev.StateText = "Playing (Active)";
+                            _log("PLAYING '" + dev.Name + "' (sole active device — all others blocked).");
                         }
                         else
                         {
                             dev.IsConnected = false;
-                            dev.StateText = "Paired (Ready)";
+                            dev.StateText = "Allowed (Waiting…)";
                             if (!quietIfOffline)
                             {
-                                _log("Could not connect to " + dev.Name + ": " + res.Status +
+                                _log("Could not connect to '" + dev.Name + "': " + res.Status +
                                      (res.ExtendedError != null ? " (" + res.ExtendedError.Message + ")" : ""));
                             }
                         }
                     }
-                    UpdateActiveNameLocked();
+                    UpdateActiveLocked();
                 }
                 NotifyChanged();
             }
@@ -302,6 +577,13 @@ namespace AirWaveReceiver
             }
         }
 
+        public void DisconnectActive()
+        {
+            string activeId;
+            lock (_lock) { activeId = _activeDeviceId; }
+            if (!string.IsNullOrEmpty(activeId)) Disconnect(activeId);
+        }
+
         public void Disconnect(string id)
         {
             string devName = id;
@@ -311,28 +593,15 @@ namespace AirWaveReceiver
                 {
                     devName = dev.Name;
                     dev.IsConnected = false;
-                    dev.StateText = "Disconnected";
+                    dev.StateText = string.Equals(id, _allowedDeviceId, StringComparison.Ordinal)
+                        ? "Allowed (Disconnected)"
+                        : "Blocked";
                 }
-                if (_connections.TryGetValue(id, out AudioPlaybackConnection conn))
-                {
-                    try { conn.Dispose(); } catch { }
-                    _connections.Remove(id);
-                }
-                _openingIds.Remove(id);
-                UpdateActiveNameLocked();
+                DisposeConnectionLocked(id);
+                UpdateActiveLocked();
             }
-            _log("Disconnected Bluetooth Speaker from " + devName);
+            _log("Disconnected '" + devName + "'.");
             NotifyChanged();
-        }
-
-        public void DisconnectAll()
-        {
-            List<string> ids;
-            lock (_lock)
-            {
-                ids = _connections.Keys.ToList();
-            }
-            foreach (string id in ids) Disconnect(id);
         }
 
         private void NotifyChanged()
@@ -346,12 +615,10 @@ namespace AirWaveReceiver
             try { _watcher?.Stop(); } catch { }
             lock (_lock)
             {
-                foreach (AudioPlaybackConnection conn in _connections.Values)
-                {
-                    try { conn.Dispose(); } catch { }
-                }
-                _connections.Clear();
+                List<string> ids = _connections.Keys.ToList();
+                foreach (string id in ids) DisposeConnectionLocked(id);
                 _openingIds.Clear();
+                _activeDeviceId = "";
                 _activeDeviceName = "";
             }
         }

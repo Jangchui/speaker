@@ -290,8 +290,14 @@ namespace AirWaveReceiver
             this.Controls.Add(hero);
             y += 128;
 
-            // Paired Phones Card
-            Panel btCard = CreateCard(pad, y, w, 166, "Paired Bluetooth Phones");
+            // Paired Phones Card (Strict Single-Device Control)
+            Panel btCard = CreateCard(pad, y, w, 166, "Device Control — Strictly ONE Device Allowed at a Time");
+            Button blockAllBtn = MakeButton("Block All", Color.FromArgb(69, 10, 24), Color.FromArgb(253, 164, 175), 78, 23);
+            blockAllBtn.Location = new Point(w - 176, 6);
+            blockAllBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            blockAllBtn.Click += delegate { _btSpeaker?.BlockAll(); };
+            btCard.Controls.Add(blockAllBtn);
+
             Button refreshBtn = MakeButton("Refresh", ColCardAlt, ColText, 78, 23);
             refreshBtn.Location = new Point(w - 92, 6);
             refreshBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
@@ -310,30 +316,27 @@ namespace AirWaveReceiver
                 Size = new Size(w - 158, 92),
                 Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
             };
-            _btList.Columns.Add("Device", 250);
-            _btList.Columns.Add("Status", 220);
+            _btList.Columns.Add("Device", 200);
+            _btList.Columns.Add("Access", 85);
+            _btList.Columns.Add("Status", 185);
             btCard.Controls.Add(_btList);
 
-            _connectBtn = MakeButton("Connect", ColEmerald, Color.FromArgb(3, 26, 18), 122, 36);
+            _connectBtn = MakeButton("Allow & Play", ColEmerald, Color.FromArgb(3, 26, 18), 122, 36);
             _connectBtn.Location = new Point(w - 134, 44);
             _connectBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             _connectBtn.Click += async delegate
             {
-                if (_btList.SelectedItems.Count == 0 && _btList.Items.Count > 0)
-                    _btList.Items[0].Selected = true;
-                if (_btList.SelectedItems.Count > 0)
+                if (_btList.SelectedItems.Count == 0)
                 {
-                    string id = _btList.SelectedItems[0].Tag as string;
-                    if (!string.IsNullOrEmpty(id)) await _btSpeaker.ConnectAsync(id);
+                    Log("Select a device in the list first, then click 'Allow & Play'.");
+                    return;
                 }
-                else
-                {
-                    Log("No paired Bluetooth phone found. Click 'Bluetooth Settings' to pair your phone first.");
-                }
+                string id = _btList.SelectedItems[0].Tag as string;
+                if (!string.IsNullOrEmpty(id)) await _btSpeaker.AllowAndConnectAsync(id);
             };
             btCard.Controls.Add(_connectBtn);
 
-            _disconnectBtn = MakeButton("Disconnect", ColCardAlt, ColDim, 122, 36);
+            _disconnectBtn = MakeButton("Block Device", Color.FromArgb(69, 10, 24), Color.FromArgb(253, 164, 175), 122, 36);
             _disconnectBtn.Location = new Point(w - 134, 90);
             _disconnectBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             _disconnectBtn.Click += delegate
@@ -341,20 +344,20 @@ namespace AirWaveReceiver
                 if (_btList.SelectedItems.Count > 0)
                 {
                     string id = _btList.SelectedItems[0].Tag as string;
-                    if (!string.IsNullOrEmpty(id)) _btSpeaker.Disconnect(id);
+                    if (!string.IsNullOrEmpty(id)) _btSpeaker.BlockDevice(id);
                 }
                 else
                 {
-                    _btSpeaker?.DisconnectAll();
+                    _btSpeaker?.DisconnectActive();
                 }
             };
             btCard.Controls.Add(_disconnectBtn);
 
-            _autoConnectChk = MakeCheck("Auto-connect paired phone", 14, 140, true);
+            _autoConnectChk = MakeCheck("Auto-reconnect allowed device", 14, 140, true);
             _autoConnectChk.CheckedChanged += delegate { if (_btSpeaker != null) _btSpeaker.AutoConnect = _autoConnectChk.Checked; };
             btCard.Controls.Add(_autoConnectChk);
 
-            _startWithWinChk = MakeCheck("Start with Windows", 230, 140, IsStartupEnabled());
+            _startWithWinChk = MakeCheck("Start with Windows", 240, 140, IsStartupEnabled());
             _startWithWinChk.CheckedChanged += delegate { SetStartupEnabled(_startWithWinChk.Checked); };
             btCard.Controls.Add(_startWithWinChk);
 
@@ -465,7 +468,7 @@ namespace AirWaveReceiver
             _volTimer.Start();
 
             _reconnectTimer = new System.Windows.Forms.Timer { Interval = 8000 };
-            _reconnectTimer.Tick += delegate { _btSpeaker?.TryAutoReconnectAll(); };
+            _reconnectTimer.Tick += delegate { _btSpeaker?.TryAutoReconnectAllowed(); };
             _reconnectTimer.Start();
 
             this.FormClosing += OnClosing;
@@ -475,8 +478,9 @@ namespace AirWaveReceiver
         {
             ContextMenuStrip menu = new ContextMenuStrip();
             menu.Items.Add("Open AirWave Speaker", null, delegate { ShowFromTray(); });
-            menu.Items.Add("Connect Paired Phone", null, delegate { _btSpeaker?.TryAutoReconnectAll(); });
-            menu.Items.Add("Disconnect", null, delegate { _btSpeaker?.DisconnectAll(); });
+            menu.Items.Add("Reconnect Allowed Device", null, delegate { _btSpeaker?.TryAutoReconnectAllowed(); });
+            menu.Items.Add("Disconnect Active", null, delegate { _btSpeaker?.DisconnectActive(); });
+            menu.Items.Add("Block All Devices", null, delegate { _btSpeaker?.BlockAll(); });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Exit", null, delegate
             {
@@ -590,9 +594,17 @@ namespace AirWaveReceiver
             {
                 Log("WARNING: DisableAbsoluteVolume=1 in Windows Registry — click 'Enable Abs Vol' and restart Windows.");
             }
-            _btSpeaker = new BluetoothSpeakerManager(Log, () => UiInvoke(RefreshUi));
+            _btSpeaker = new BluetoothSpeakerManager(
+                Log,
+                () => UiInvoke(RefreshUi),
+                onPolicyChanged: () => _volSyncServer?.DisconnectClients());
             _btSpeaker.Start();
-            _volSyncServer = new BluetoothVolumeSyncServer(_pcName, ApplyRemoteVolume, () => UiInvoke(RefreshUi), Log);
+            _volSyncServer = new BluetoothVolumeSyncServer(
+                _pcName,
+                ApplyRemoteVolume,
+                () => UiInvoke(RefreshUi),
+                Log,
+                hasAllowedDevice: () => _btSpeaker != null && _btSpeaker.HasAllowedDevice);
             _volSyncServer.Start();
             OnVolumeTick(null, EventArgs.Empty);
         }
@@ -675,6 +687,7 @@ namespace AirWaveReceiver
             if (this.IsDisposed || _btSpeaker == null) return;
 
             bool live = _btSpeaker.HasActiveConnection;
+            bool hasAllowed = _btSpeaker.HasAllowedDevice;
             if (!_btSpeaker.IsSupported)
             {
                 _statusPill.Text = "UNAVAILABLE";
@@ -686,23 +699,33 @@ namespace AirWaveReceiver
             }
             else if (live)
             {
-                _statusPill.Text = "CONNECTED";
+                _statusPill.Text = "PLAYING (1/1)";
                 _statusPill.BackColor = ColEmeraldDark;
                 _statusPill.ForeColor = Color.FromArgb(110, 231, 183);
-                _heroTitle.Text = "Playing from " + _btSpeaker.ActiveDeviceName;
+                _heroTitle.Text = "Playing: " + _btSpeaker.ActiveDeviceName;
                 _heroTitle.ForeColor = Color.FromArgb(110, 231, 183);
-                _heroSub.Text = "All phone apps play here — phone speaker is silent. Use your phone's volume buttons anytime.";
-                if (_trayIcon != null) _trayIcon.Text = "AirWave — Connected: " + _btSpeaker.ActiveDeviceName;
+                _heroSub.Text = "Strict single-device mode active — all other devices are blocked.";
+                if (_trayIcon != null) _trayIcon.Text = "AirWave — Playing: " + _btSpeaker.ActiveDeviceName;
+            }
+            else if (hasAllowed)
+            {
+                _statusPill.Text = "ALLOWED (WAIT)";
+                _statusPill.BackColor = Color.FromArgb(12, 45, 66);
+                _statusPill.ForeColor = ColCyan;
+                _heroTitle.Text = "Waiting for " + _btSpeaker.AllowedDeviceName;
+                _heroTitle.ForeColor = ColText;
+                _heroSub.Text = "Only this device is allowed to play. All other paired devices are blocked.";
+                if (_trayIcon != null) _trayIcon.Text = "AirWave — Waiting: " + _btSpeaker.AllowedDeviceName;
             }
             else
             {
-                _statusPill.Text = "READY";
-                _statusPill.BackColor = Color.FromArgb(12, 45, 66);
-                _statusPill.ForeColor = ColCyan;
-                _heroTitle.Text = "Waiting for Paired Phone…";
-                _heroTitle.ForeColor = ColText;
-                _heroSub.Text = "Pair your phone once in Windows Bluetooth Settings, then select \"" + _pcName + "\" or click Connect.";
-                if (_trayIcon != null) _trayIcon.Text = "AirWave Bluetooth Speaker (Ready)";
+                _statusPill.Text = "LOCKED (0/1)";
+                _statusPill.BackColor = Color.FromArgb(69, 26, 3);
+                _statusPill.ForeColor = ColAmber;
+                _heroTitle.Text = "No Device Allowed";
+                _heroTitle.ForeColor = ColAmber;
+                _heroSub.Text = "Strict mode: select a phone below and click 'Allow & Play' to allow it.";
+                if (_trayIcon != null) _trayIcon.Text = "AirWave — Locked (No Device Allowed)";
             }
 
             if (_volSyncLabel != null && _volSyncServer != null)
@@ -722,7 +745,7 @@ namespace AirWaveReceiver
             List<BluetoothSinkDevice> devs = _btSpeaker.SnapshotDevices();
             StringBuilder sig = new StringBuilder();
             foreach (BluetoothSinkDevice d in devs)
-                sig.Append(d.Id).Append('|').Append(d.Name).Append('|').Append(d.StateText).Append('\n');
+                sig.Append(d.Id).Append('|').Append(d.Name).Append('|').Append(d.IsAllowed).Append('|').Append(d.StateText).Append('\n');
             string newSig = sig.ToString();
             if (!string.Equals(_btList.Tag as string, newSig, StringComparison.Ordinal))
             {
@@ -732,7 +755,9 @@ namespace AirWaveReceiver
                 foreach (BluetoothSinkDevice d in devs)
                 {
                     ListViewItem item = new ListViewItem(d.Name) { Tag = d.Id };
+                    item.SubItems.Add(d.IsAllowed ? "ALLOWED" : "BLOCKED");
                     item.SubItems.Add(d.StateText);
+                    item.ForeColor = d.IsAllowed ? Color.FromArgb(110, 231, 183) : ColDim;
                     if (d.Id == selectedId) item.Selected = true;
                     _btList.Items.Add(item);
                 }

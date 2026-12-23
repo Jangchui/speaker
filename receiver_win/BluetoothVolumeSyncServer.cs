@@ -110,6 +110,7 @@ namespace AirWaveReceiver
         private readonly Action<int, bool> _onRemoteVolume;
         private readonly Action _onStateChanged;
         private readonly Action<string> _log;
+        private readonly Func<bool> _hasAllowedDevice;
 
         private readonly object _clientLock = new object();
         private readonly object _writeLock = new object();
@@ -126,13 +127,32 @@ namespace AirWaveReceiver
             string pcName,
             Action<int, bool> onRemoteVolume,
             Action onStateChanged,
-            Action<string> log)
+            Action<string> log,
+            Func<bool> hasAllowedDevice = null)
         {
             _pcName = pcName;
             _onRemoteVolume = onRemoteVolume;
             _onStateChanged = onStateChanged;
             _log = log;
+            _hasAllowedDevice = hasAllowedDevice;
             ConnectedPhoneName = "";
+        }
+
+        public void DisconnectClients()
+        {
+            IntPtr old;
+            lock (_clientLock)
+            {
+                _clientGen++;
+                old = _activeClient;
+                _activeClient = INVALID_SOCKET;
+                ConnectedPhoneName = "";
+            }
+            if (old != INVALID_SOCKET)
+            {
+                try { closesocket(old); } catch { }
+            }
+            NotifyState();
         }
 
         public void Start()
@@ -339,6 +359,7 @@ namespace AirWaveReceiver
                                 }
                                 if (root.TryGetProperty("volume", out JsonElement vEl) && vEl.ValueKind == JsonValueKind.Number)
                                 {
+                                    if (_hasAllowedDevice != null && !_hasAllowedDevice()) continue;
                                     int vol = Math.Max(0, Math.Min(100, vEl.GetInt32()));
                                     bool muted = root.TryGetProperty("muted", out JsonElement mEl) && mEl.ValueKind == JsonValueKind.True;
                                     _onRemoteVolume?.Invoke(vol, muted);
