@@ -21,7 +21,7 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
-      - name: Publish portable AirWaveReceiver.exe (Bluetooth A2DP + DLNA Wi-Fi + Direct PCM)
+      - name: Publish portable AirWaveReceiver.exe (BT Discovery + Wi-Fi Only PCM)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path build_out | Out-Null
@@ -105,12 +105,12 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
           fi
-          NOTES="AirWave 2.0 Wireless Speaker — Zero phone speaker audio, ZERO recording prompt, ZERO Wireless Debugging.\n\n1. Bluetooth Speaker Mode (ALL apps: Spotify, YouTube, Netflix): Pair phone once in Windows Bluetooth Settings, then click Connect inside AirWaveReceiver.exe.\n2. Wi-Fi Lossless DLNA Mode: Cast FLAC/WAV/M4A directly from BubbleUPnP, Hi-Fi Cast, Symfonium, Neutron, or VLC to 'AirWave Lossless (<PC>)'.\n3. Direct Wi-Fi PCM Mode (AirWaveSender.apk): Pick or Share audio files straight to Windows — bit-exact 16/24-bit WAV & decoded FLAC/ALAC/MP3 with zero phone speaker sound."
+          NOTES="AirWave 2.1 Wireless Speaker — Bluetooth discovers devices & hands off to Wi-Fi automatically. Audio NEVER goes through Bluetooth (100% lossless Wi-Fi PCM, zero recording prompt, zero Wireless Debugging, zero extra steps).\n\n1. Pair your Android phone with Windows Bluetooth once.\n2. Open AirWaveReceiver.exe on Windows and AirWaveSender.apk on Android.\n3. Bluetooth discovers your PC and automatically connects over Wi-Fi TCP 48911 (all phone sockets bound directly to Wi-Fi).\n4. Pick or Share any audio file (WAV/FLAC/ALAC/MP3/OGG) — streams straight over Wi-Fi only."
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release_assets/AirWaveReceiver.exe release_assets/AirWaveSender.apk --clobber
           else
             gh release create "$TAG" release_assets/AirWaveReceiver.exe release_assets/AirWaveSender.apk \
-              --title "AirWave 2.0 Wireless Speaker (BT A2DP + DLNA Wi-Fi + Direct PCM)" \
+              --title "AirWave 2.1 Wireless Speaker (BT Discovery → Wi-Fi Only Audio)" \
               --notes "$(printf "$NOTES")" \
               --latest
           fi

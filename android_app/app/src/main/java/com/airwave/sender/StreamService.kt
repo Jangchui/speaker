@@ -75,6 +75,7 @@ class StreamService : Service() {
             Thread {
                 try {
                     Socket().use { sock ->
+                        Protocol.bindToWifi(sock)
                         sock.tcpNoDelay = true
                         sock.connect(InetSocketAddress(ip, port), 4000)
                         val out = sock.getOutputStream()
@@ -208,6 +209,7 @@ class StreamService : Service() {
             try {
                 broadcastState("CONNECTING", "Connecting to $targetName ($ip)…")
                 val sock = Socket()
+                Protocol.bindToWifi(sock)
                 sock.tcpNoDelay = true
                 sock.sendBufferSize = 256 * 1024
                 sock.connect(InetSocketAddress(ip, port), 5000)

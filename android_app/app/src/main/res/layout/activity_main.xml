@@ -24,7 +24,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="2dp"
-            android:text="Direct lossless Wi-Fi speaker · No recording · Phone silent"
+            android:text="Bluetooth discovers · Audio streams ONLY over Wi-Fi (no BT audio)"
             android:textColor="@color/text_dim"
             android:textSize="13sp" />
 
@@ -41,7 +41,7 @@
                 android:id="@+id/statusText"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="READY · NO RECORDING"
+                android:text="DISCOVERING VIA BLUETOOTH…"
                 android:textColor="@color/cyan"
                 android:textSize="12sp"
                 android:textStyle="bold" />
@@ -61,7 +61,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
-                android:text="Open AirWave Receiver on your Windows laptop"
+                android:text="Open AirWave Receiver on your paired Windows laptop — connects automatically over Wi-Fi"
                 android:textColor="@color/text_dim"
                 android:textSize="13sp" />
 
@@ -203,7 +203,7 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:text="Discovered Speakers (BT + Wi-Fi)"
+                    android:text="Speakers (BT Discovery → Wi-Fi Audio)"
                     android:textColor="@color/text"
                     android:textSize="14sp"
                     android:textStyle="bold" />
@@ -232,7 +232,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="10dp"
                 android:gravity="center"
-                android:text="Scanning Bluetooth &amp; Wi-Fi…\nMake sure AirWave Receiver is open on your laptop."
+                android:text="Scanning paired Bluetooth devices…\nWi-Fi connects automatically with zero extra steps."
                 android:textColor="@color/text_dim"
                 android:textSize="12sp" />
         </LinearLayout>
@@ -285,7 +285,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="14dp"
-            android:text="Tip: For Spotify/YouTube/Netflix with zero phone speaker sound and no recording, connect via Bluetooth Speaker Mode inside AirWave Receiver on Windows. For lossless FLAC/WAV from cast apps (BubbleUPnP, Hi-Fi Cast, Symfonium, VLC), pick 'AirWave Lossless' over Wi-Fi."
+            android:text="Bluetooth is used ONLY to discover your Windows PC and hand off Wi-Fi connection details. Audio is NEVER sent over Bluetooth — it streams losslessly over Wi-Fi only."
             android:textColor="#64748B"
             android:textSize="11sp" />
     </LinearLayout>

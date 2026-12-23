@@ -1,5 +1,8 @@
 package com.airwave.sender
 
+import android.net.Network
+import java.net.DatagramSocket
+import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
@@ -15,6 +18,24 @@ object Protocol {
     const val HEADER_SIZE = 20
 
     val BT_SERVICE_UUID: UUID = UUID.fromString("8d9d2b50-8f4d-4d6e-9d8a-7f1e6b3c2a10")
+
+    /**
+     * Active Wi-Fi Network handle from ConnectivityManager.
+     * Binding sockets here prevents Android from routing local 192.168.x.x traffic
+     * over cellular data when Wi-Fi has no internet or is a hotspot.
+     */
+    @Volatile
+    var wifiNetwork: Network? = null
+
+    fun bindToWifi(sock: Socket) {
+        val net = wifiNetwork ?: return
+        runCatching { net.bindSocket(sock) }
+    }
+
+    fun bindToWifi(sock: DatagramSocket) {
+        val net = wifiNetwork ?: return
+        runCatching { net.bindSocket(sock) }
+    }
 
     fun buildHeader(
         bits: Int,
@@ -43,13 +64,15 @@ data class ReceiverDevice(
     val tcpPort: Int,
     var viaBluetooth: Boolean = false,
     var viaWifi: Boolean = false,
+    var wifiVerified: Boolean = false,
     var btAddress: String? = null,
     var lastSeenMs: Long = System.currentTimeMillis()
 ) {
     val badge: String
         get() = when {
-            viaBluetooth && viaWifi -> "BT + Wi-Fi"
-            viaBluetooth -> "Bluetooth"
+            viaBluetooth && wifiVerified -> "BT → Wi-Fi"
+            wifiVerified -> "Wi-Fi Live"
+            viaBluetooth -> "BT (Connecting…)"
             else -> "Wi-Fi"
         }
 }

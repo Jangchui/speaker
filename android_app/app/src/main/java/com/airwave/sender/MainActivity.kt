@@ -45,6 +45,7 @@ class MainActivity : AppCompatActivity() {
     private var lastDevices: List<ReceiverDevice> = emptyList()
     private val queueUris = ArrayList<Uri>()
     private var currentTrackName: String = ""
+    private var autoPlayPending: Boolean = false
 
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -63,10 +64,12 @@ class MainActivity : AppCompatActivity() {
             if (!queueUris.contains(uri)) queueUris.add(uri)
         }
         renderQueue()
-        if (selectedDevice != null && !StreamService.isStreaming) {
+        if (selectedDevice?.wifiVerified == true && !StreamService.isStreaming) {
+            autoPlayPending = false
             playQueueFrom(0)
-        } else if (selectedDevice == null) {
-            Toast.makeText(this, "Added ${uris.size} track(s). Select your Windows speaker to play.", Toast.LENGTH_SHORT).show()
+        } else {
+            autoPlayPending = true
+            Toast.makeText(this, "Added ${uris.size} track(s). Will play automatically once Wi-Fi connects.", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -102,13 +105,50 @@ class MainActivity : AppCompatActivity() {
         manualIpEdit = findViewById(R.id.manualIpEdit)
         useManualBtn = findViewById(R.id.useManualBtn)
 
-        discovery = DiscoveryManager(this) { list ->
-            lastDevices = list
-            if (selectedDevice == null && list.isNotEmpty()) {
-                selectDevice(list[0])
+        discovery = DiscoveryManager(
+            this,
+            onUpdate = { list ->
+                lastDevices = list
+                val best = list.firstOrNull { it.wifiVerified } ?: list.firstOrNull()
+                if (best != null && (selectedDevice == null || (!selectedDevice!!.wifiVerified && best.wifiVerified) || (selectedDevice!!.ip == best.ip && selectedDevice!!.tcpPort == best.tcpPort))) {
+                    val becameVerified = selectedDevice?.wifiVerified != true && best.wifiVerified
+                    selectedDevice = best
+                    if (!StreamService.isStreaming) {
+                        selectedTargetText.text = best.name
+                        if (becameVerified) {
+                            detailText.text = "${best.badge}  ·  ${best.ip}:${best.tcpPort}  ·  Audio Wi-Fi only (no BT audio)"
+                            statusText.text = "WI-FI CONNECTED · AUDIO WI-FI ONLY"
+                            statusText.setTextColor(Color.parseColor("#6EE7B7"))
+                        }
+                    }
+                    // Auto-start playback ONLY when user queued/shared files while waiting for Wi-Fi
+                    if (best.wifiVerified && autoPlayPending && queueUris.isNotEmpty() && !StreamService.isStreaming) {
+                        autoPlayPending = false
+                        playQueueFrom(0)
+                    }
+                }
+                renderDevices(list)
+            },
+            onStatus = { msg ->
+                if (!StreamService.isStreaming) {
+                    detailText.text = msg
+                    when {
+                        msg.startsWith("Connected over Wi-Fi") -> {
+                            statusText.text = "WI-FI CONNECTED · AUDIO WI-FI ONLY"
+                            statusText.setTextColor(Color.parseColor("#6EE7B7"))
+                        }
+                        msg.startsWith("Wi-Fi failed") -> {
+                            statusText.text = "BT FOUND · WI-FI UNREACHABLE"
+                            statusText.setTextColor(Color.parseColor("#F59E0B"))
+                        }
+                        msg.startsWith("Found ") -> {
+                            statusText.text = "BT DISCOVERED → CONNECTING WI-FI…"
+                            statusText.setTextColor(Color.parseColor("#38BDF8"))
+                        }
+                    }
+                }
             }
-            renderDevices(list)
-        }
+        )
 
         pickFilesBtn.setOnClickListener {
             filePickerLauncher.launch(arrayOf("audio/*"))
@@ -117,6 +157,7 @@ class MainActivity : AppCompatActivity() {
         prevBtn.setOnClickListener { sendServiceAction(StreamService.ACTION_PREV) }
         nextBtn.setOnClickListener { sendServiceAction(StreamService.ACTION_NEXT) }
         stopBtn.setOnClickListener {
+            autoPlayPending = false
             sendServiceAction(StreamService.ACTION_STOP)
             updateUiStatus("IDLE", "Stream stopped")
         }
@@ -132,7 +173,7 @@ class MainActivity : AppCompatActivity() {
 
         scanBtn.setOnClickListener {
             discovery.scanBluetoothNow()
-            Toast.makeText(this, "Scanning Bluetooth & Wi-Fi…", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Discovering via Bluetooth → Wi-Fi…", Toast.LENGTH_SHORT).show()
         }
 
         useManualBtn.setOnClickListener {
@@ -195,7 +236,13 @@ class MainActivity : AppCompatActivity() {
                 if (!queueUris.contains(u)) queueUris.add(u)
             }
             renderQueue()
-            if (selectedDevice != null) playQueueFrom(queueUris.indexOf(added[0]).coerceAtLeast(0))
+            if (selectedDevice?.wifiVerified == true) {
+                autoPlayPending = false
+                playQueueFrom(queueUris.indexOf(added[0]).coerceAtLeast(0))
+            } else {
+                autoPlayPending = true
+                detailText.text = "Queued ${added.size} track(s) — will play automatically once Wi-Fi connects"
+            }
         }
     }
 
@@ -245,7 +292,11 @@ class MainActivity : AppCompatActivity() {
     private fun selectDevice(dev: ReceiverDevice) {
         selectedDevice = dev
         selectedTargetText.text = dev.name
-        detailText.text = "${dev.badge}  ·  ${dev.ip}:${dev.tcpPort}  ·  Phone speaker silent"
+        detailText.text = if (dev.wifiVerified) {
+            "${dev.badge}  ·  ${dev.ip}:${dev.tcpPort}  ·  Audio Wi-Fi only (no BT audio)"
+        } else {
+            "${dev.badge}  ·  ${dev.ip}:${dev.tcpPort}  ·  Connecting over Wi-Fi…"
+        }
         renderDevices(lastDevices)
     }
 
@@ -331,8 +382,8 @@ class MainActivity : AppCompatActivity() {
                 text = dev.badge
                 textSize = 11f
                 setPadding(18, 8, 18, 8)
-                setBackgroundColor(Color.parseColor("#0C2D42"))
-                setTextColor(if (dev.viaBluetooth) Color.parseColor("#6EE7B7") else Color.parseColor("#7DD3FC"))
+                setBackgroundColor(if (dev.wifiVerified) Color.parseColor("#064E3B") else Color.parseColor("#0C2D42"))
+                setTextColor(if (dev.wifiVerified) Color.parseColor("#6EE7B7") else Color.parseColor("#7DD3FC"))
             }
 
             row.addView(left)
@@ -364,8 +415,9 @@ class MainActivity : AppCompatActivity() {
                 playPauseBtn.text = "Play"
             }
             else -> {
-                statusText.text = "READY · NO RECORDING"
-                statusText.setTextColor(Color.parseColor("#38BDF8"))
+                val verified = selectedDevice?.wifiVerified == true
+                statusText.text = if (verified) "WI-FI CONNECTED · AUDIO WI-FI ONLY" else "SEARCHING VIA BLUETOOTH…"
+                statusText.setTextColor(if (verified) Color.parseColor("#6EE7B7") else Color.parseColor("#38BDF8"))
                 playPauseBtn.text = "Play"
             }
         }
